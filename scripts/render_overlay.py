@@ -1,0 +1,327 @@
+"""
+config.yaml のウィジェット定義 + テレメトリから、pycairoで各フレームをRGBA描画し、
+透明背景のProRes 4444動画(.mov)としてffmpegへ直接パイプする。
+
+pycairo を採用している理由: Pillow/OpenCVとのベンチマークで
+1920x1080 RGBA・同等の描画内容(ゲージ円弧+針+テキスト+半透明パネル)において
+pycairoが最速だったため(pycairo 0.47ms/frame, Pillow 1.75ms/frame, OpenCV 2.46ms/frame)。
+加えてOpenCVはTrueTypeフォントに対応していないという実用上の弱点もある。
+
+このスクリプトが動画編集ソフトで合成する前提の「オーバレイ単体」を出力する。
+実際の動画への焼き込みはしない。
+"""
+import argparse
+import json
+import math
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import cairo
+import numpy as np
+import yaml
+
+from telemetry import load_telemetry
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".osv"}
+
+# Osmo 360の魚眼ストリームは正方形(例: 3840x3840)でprobe_video()の解像度をそのまま
+# 使うとオーバレイが不適切なアスペクト比になるため、360カメラは既定解像度を明示的に指定する(4K/UHD)
+RESOLUTION_360 = (3840, 2160)
+
+JST = timezone(timedelta(hours=9))
+
+# DJIのGPSDateTimeは名目上UTCのはずだが、サンプル2本(Osmo Action/Osmo 360の両方)を
+# QuickTimeのCreateDate(コンテナ標準でUTC)およびファイル名(DJIの慣例でローカル/JST時刻)と
+# 突き合わせたところ、実際には真のUTCから9時間遅れた値(=正しいJSTから18時間遅れた値)に
+# なっていることを確認した(カメラ側のタイムゾーン処理の不具合とみられる、既知の制約)。
+# そのため単純なUTC+9ではなく、+18時間で補正してからJSTの壁時計時刻として扱う。
+GPS_DATETIME_TO_JST_CORRECTION_HOURS = 18
+
+
+def gps_datetime_to_jst(gps_datetime_str):
+    """exiftoolのGPSDateTime(生値、実際は真のUTCから9時間遅れている)をJSTのdatetimeに変換する"""
+    dt_naive = datetime.strptime(gps_datetime_str, "%Y:%m:%d %H:%M:%S")
+    dt_jst_naive = dt_naive + timedelta(hours=GPS_DATETIME_TO_JST_CORRECTION_HOURS)
+    return dt_jst_naive.replace(tzinfo=JST)
+
+
+def is_360_video(path):
+    return Path(path).suffix.lower() == ".osv"
+
+
+def probe_video(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    streams = json.loads(out)["streams"]
+    v = next(s for s in streams if s["codec_type"] == "video" and s.get("nb_frames"))
+    num, den = v["r_frame_rate"].split("/")
+    return int(v["width"]), int(v["height"]), int(num), int(den)
+
+
+def pct(v, base):
+    if isinstance(v, str) and v.endswith("%"):
+        return float(v[:-1]) / 100.0 * base
+    return float(v)
+
+
+def to_dms(deg, is_lat):
+    hemi = ("N" if deg >= 0 else "S") if is_lat else ("E" if deg >= 0 else "W")
+    deg = abs(deg)
+    d = int(deg)
+    m_full = (deg - d) * 60
+    m = int(m_full)
+    s = (m_full - m) * 60
+    return f"{d}°{m:02d}'{s:05.2f}\"{hemi}"
+
+
+def panel(ctx, x, y, w, h, alpha=0.35):
+    ctx.set_source_rgba(0, 0, 0, alpha)
+    r = 14
+    ctx.new_path()
+    ctx.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    ctx.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    ctx.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    ctx.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+    ctx.fill()
+
+
+def label_value(ctx, x, y, w, h, label, value, value_size=None, show_label=True):
+    panel(ctx, x, y, w, h)
+    value_size = value_size or h * 0.5
+
+    if show_label:
+        label_size = h * 0.22
+        ctx.set_source_rgba(1, 1, 1, 0.75)
+        ctx.select_font_face("Helvetica", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        ctx.set_font_size(label_size)
+        ctx.move_to(x + w * 0.05, y + label_size + h * 0.08)
+        ctx.show_text(label)
+        value_y = y + h * 0.85
+    else:
+        # ラベルなしの場合はパネル内で値を縦方向に中央寄せする
+        value_y = y + h * 0.5 + value_size * 0.35
+
+    ctx.set_source_rgba(1, 1, 1, 1)
+    ctx.select_font_face("Helvetica", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    ctx.set_font_size(value_size)
+    ctx.move_to(x + w * 0.05, value_y)
+    ctx.show_text(value)
+
+
+# 進行方向の針の色。「いろは Vivid」の赤をイメージした鮮やかな赤(#E6142B)
+HEADING_ARROW_COLOR = (0.906, 0.078, 0.169)
+
+
+def draw_compass(ctx, x, y, w, h, heading_deg):
+    cx, cy = x + w / 2, y + h / 2
+    r = min(w, h) / 2 * 0.85
+    panel(ctx, x, y, w, h)
+
+    ctx.set_source_rgba(1, 1, 1, 0.5)
+    ctx.set_line_width(max(1.5, r * 0.02))
+    ctx.arc(cx, cy, r, 0, 2 * math.pi)
+    ctx.stroke()
+
+    ctx.select_font_face("Helvetica", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    ctx.set_font_size(r * 0.28)
+    for label, ang in [("N", 0), ("E", 90), ("S", 180), ("W", 270)]:
+        rad = math.radians(ang)
+        tx = cx + math.sin(rad) * r * 0.78
+        ty = cy - math.cos(rad) * r * 0.78
+        ext = ctx.text_extents(label)
+        ctx.move_to(tx - ext.width / 2, ty + ext.height / 2)
+        ctx.set_source_rgba(1, 1, 1, 1 if label == "N" else 0.6)
+        ctx.show_text(label)
+
+    # 矢羽根型の三角形(先端+燕尾の切り込み)を進行方向に回転させて描く
+    ctx.save()
+    ctx.translate(cx, cy)
+    ctx.rotate(math.radians(heading_deg))
+    ctx.set_source_rgba(*HEADING_ARROW_COLOR, 1)
+    ctx.move_to(0, -r * 0.85)
+    ctx.line_to(r * 0.32, r * 0.5)
+    ctx.line_to(0, r * 0.18)
+    ctx.line_to(-r * 0.32, r * 0.5)
+    ctx.close_path()
+    ctx.fill_preserve()
+    ctx.set_source_rgba(1, 1, 1, 0.9)
+    ctx.set_line_width(max(1, r * 0.015))
+    ctx.stroke()
+    ctx.restore()
+
+    ctx.set_source_rgba(1, 1, 1, 0.9)
+    ctx.arc(cx, cy, r * 0.05, 0, 2 * math.pi)
+    ctx.fill()
+
+    label = f"{round(heading_deg) % 360:3d}°"
+    ctx.select_font_face("Helvetica", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    ctx.set_font_size(h * 0.16)
+    ext = ctx.text_extents(label)
+    ctx.set_source_rgba(0, 0, 0, 0.35)
+    ctx.rectangle(cx - ext.width / 2 - 8, y + h + h * 0.06, ext.width + 16, h * 0.24)
+    ctx.fill()
+    ctx.move_to(cx - ext.width / 2, y + h + h * 0.24)
+    ctx.set_source_rgba(1, 1, 1, 1)
+    ctx.show_text(label)
+
+
+def render_frame(ctx, widgets, row, W, H):
+    for wdg in widgets:
+        if not wdg.get("enabled", True):
+            continue
+        x = pct(wdg["position"]["x"], W)
+        y = pct(wdg["position"]["y"], H)
+        w = pct(wdg["size"]["width"], W)
+        h = pct(wdg["size"]["height"], H)
+        t = wdg["type"]
+
+        if t == "speed":
+            label_value(ctx, x, y, w, h, None, f"{row.speed_kt_smooth:4.1f} kt", value_size=h * 0.55, show_label=False)
+        elif t == "datetime":
+            dt_jst = gps_datetime_to_jst(row.gps_datetime)
+            label_value(ctx, x, y, w, h, "TIME (JST)", dt_jst.strftime("%Y-%m-%d %H:%M:%S"), value_size=h * 0.45)
+        elif t == "position":
+            panel(ctx, x, y, w, h)
+            ctx.select_font_face("Helvetica", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            ctx.set_font_size(h * 0.22)
+            ctx.set_source_rgba(1, 1, 1, 0.75)
+            ctx.move_to(x + w * 0.05, y + h * 0.35)
+            ctx.show_text("POSITION")
+            ctx.set_source_rgba(1, 1, 1, 1)
+            ctx.set_font_size(h * 0.32)
+            ctx.move_to(x + w * 0.05, y + h * 0.68)
+            ctx.show_text(to_dms(row.lat, True))
+            ctx.move_to(x + w * 0.05, y + h * 0.95)
+            ctx.show_text(to_dms(row.lon, False))
+        elif t == "heading":
+            draw_compass(ctx, x, y, w, h, row.heading_deg_smooth)
+
+
+def unpremultiply_bgra(buf, W, H):
+    # cairoのARGB32はプリマルチプライ済み(BGRAバイト順、リトルエンディアン)のため、
+    # ffmpegへ渡す前にストレートアルファへ変換する(そのままだと半透明の縁が暗く滲む)
+    arr = np.ndarray(shape=(H, W, 4), dtype=np.uint8, buffer=buf).copy()
+    a = arr[:, :, 3].astype(np.float32)
+    safe_a = np.where(a == 0, 1, a)
+    for c in range(3):
+        arr[:, :, c] = np.clip(arr[:, :, c].astype(np.float32) * 255.0 / safe_a, 0, 255).astype(np.uint8)
+    return arr
+
+
+def start_timestamp_str(df):
+    """テレメトリの先頭行(=動画開始時点)のGPS時刻(JST)をファイル名向けの文字列にする"""
+    dt_jst = gps_datetime_to_jst(df.iloc[0]["gps_datetime"])
+    return dt_jst.strftime("%Y%m%dT%H%M%S")
+
+
+def render_video(video_path, config, output_path, df):
+    W, H, fps_num, fps_den = probe_video(str(video_path))
+    out_res = (config.get("video", {}) or {}).get("output", {}).get("resolution")
+    if out_res:
+        W, H = out_res["width"], out_res["height"]
+    elif is_360_video(video_path):
+        W, H = RESOLUTION_360
+
+    # GPSの値は概ね1秒に1回しか更新されないため、動画本来のフレームレートで
+    # 描画する必要はない。1秒ごとに間引いてから固定1fpsで出力する
+    df = df.assign(_sec=df["sample_time"].astype(int)).drop_duplicates("_sec", keep="first").reset_index(drop=True)
+
+    print(f"[{video_path.name}] resolution={W}x{H} fps=1 (source={fps_num}/{fps_den})", file=sys.stderr)
+    widgets = config["widgets"]
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{W}x{H}",
+        "-r", "1",
+        "-i", "-",
+        "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
+        "-vendor", "apl0", "-alpha_bits", "16",
+        str(output_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+
+    for i, row in enumerate(df.itertuples()):
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+        ctx = cairo.Context(surface)
+        render_frame(ctx, widgets, row, W, H)
+        surface.flush()
+        frame = unpremultiply_bgra(surface.get_data(), W, H)
+        proc.stdin.write(frame.tobytes())
+        if i % 20 == 0:
+            print(f"[{video_path.name}] frame {i}/{len(df)}", file=sys.stderr)
+
+    proc.stdin.close()
+    proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed (exit {proc.returncode}) for {video_path}")
+    print("done:", output_path)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="GPSテレメトリからダッシュボードオーバレイ動画(透明背景)を生成する")
+    ap.add_argument("config", help="オーバレイ設定YAML")
+    ap.add_argument("--video", help="元のDJI動画ファイル(単一ファイル処理。--outputと併用)")
+    ap.add_argument("--output", help="出力先.mov(単一ファイル処理。--videoと併用)")
+    ap.add_argument("--input-dir", help="入力ディレクトリ(一括処理。中の動画ファイルをすべて処理する)")
+    ap.add_argument("--output-dir", help="出力先ディレクトリ(一括処理。--input-dirと併用)")
+    ap.add_argument("--smoothing-seconds", type=float, default=2.0, help="速度の移動平均の窓幅(秒)")
+    ap.add_argument("--heading-smoothing-seconds", type=float, default=5.0, help="進行方向の移動平均の窓幅(秒)")
+    args = ap.parse_args()
+
+    batch = bool(args.input_dir or args.output_dir)
+    single = bool(args.video or args.output)
+    if batch and single:
+        ap.error("--video/--outputと--input-dir/--output-dirは同時に指定できません")
+    if batch and not (args.input_dir and args.output_dir):
+        ap.error("--input-dirと--output-dirは両方指定してください")
+    if single and not (args.video and args.output):
+        ap.error("--videoと--outputは両方指定してください")
+    if not batch and not single:
+        ap.error("--video/--outputか、--input-dir/--output-dirのいずれかを指定してください")
+
+    config = yaml.safe_load(open(args.config))
+
+    if single:
+        video_path = Path(args.video)
+        df = load_telemetry(
+            str(video_path),
+            smoothing_seconds=args.smoothing_seconds,
+            heading_smoothing_seconds=args.heading_smoothing_seconds,
+        )
+        render_video(video_path, config, Path(args.output), df)
+        return
+
+    input_dir = Path(args.input_dir)
+    output_dir = Path(args.output_dir)
+    videos = sorted(p for p in input_dir.iterdir() if p.suffix.lower() in VIDEO_EXTENSIONS)
+    if not videos:
+        ap.error(f"{input_dir} に動画ファイル({', '.join(sorted(VIDEO_EXTENSIONS))})が見つかりません")
+
+    failed = []
+    for video_path in videos:
+        try:
+            df = load_telemetry(
+                str(video_path),
+                smoothing_seconds=args.smoothing_seconds,
+                heading_smoothing_seconds=args.heading_smoothing_seconds,
+            )
+            output_path = output_dir / f"{video_path.stem}_overlay_{start_timestamp_str(df)}.mov"
+            render_video(video_path, config, output_path, df)
+        except Exception as e:
+            print(f"[{video_path.name}] failed: {e}", file=sys.stderr)
+            failed.append(video_path.name)
+
+    print(f"done: {len(videos) - len(failed)}/{len(videos)} succeeded", file=sys.stderr)
+    if failed:
+        print("failed:", ", ".join(failed), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

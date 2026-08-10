@@ -1,0 +1,8 @@
+# pipインストール前にHomebrewでシステム依存を入れておくこと:
+#   brew install exiftool ffmpeg cairo pkg-config
+numpy>=2.0
+pandas>=2.3
+pycairo>=1.28
+PyYAML>=6.0
+requests>=2.32
+Pillow>=11.0
