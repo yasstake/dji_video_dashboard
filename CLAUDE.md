@@ -39,10 +39,16 @@ Adobe After Effectsは使わず、Pythonコードでオーバレイを生成す�
 * 描画ライブラリ: **pycairo**。Pillow/OpenCVとのベンチマーク（1920x1080 RGBA、ゲージ円弧+針+テキスト+半透明パネル相当の描画をそれぞれ200回)の結果、pycairoが最速（0.47ms/frame、Pillowの約4倍・OpenCVの約5倍）。加えてOpenCVはTrueTypeフォント非対応という弱点もあり不採用
 * 出力形式: `ffmpeg`に生のBGRAフレームをパイプし、`prores_ks`で`yuva444p10le`（アルファ付きProRes 4444）の`.mov`にエンコード。cairoのARGB32はプリマルチプライ済みアルファのため、書き出し前にストレートアルファへ変換している（そうしないと半透明の縁が暗く滲む）
 * 実装: `scripts/telemetry.py`（exiftoolでのGPS抽出＋速度/方位算出＋平滑化）、`scripts/render_overlay.py`（pycairo描画＋ffmpegエンコード）。単一ファイル処理(`--video`/`--output`)に加え、ディレクトリ一括処理(`--input-dir`/`--output-dir`、対象拡張子`.mp4`/`.mov`/`.osv`)にも対応。一括処理時の出力ファイル名は`<元のファイル名>_overlay_<動画開始時のGPS日時、JST>.mov`（1本の処理が失敗しても残りは続行し、最後に失敗一覧を表示）。出力動画のFPSは**1固定**（GPSの値は概ね1秒に1回しか更新されないため、動画本来のフレームレートで描画する必要がなく、テレメトリを1秒ごとに間引いてから描画している）
+* **元動画のタイムコードとの同期**（決定・実装済み）: 出力フレームNは常に元動画のN秒目に対応させる必要がある（動画編集ソフトでt=0から重ねる前提のため）。素朴にテレメトリを取得できた順に1fps化すると、GPS未ロックによる先頭欠測や途中の欠測があった場合、出力の先頭フレームがずれて全体がシフトしてしまう不具合があったため、`scripts/telemetry.py`の`resample_to_video_seconds()`で対応: ffprobeで取得した動画本来の尺(`render_overlay.py`の`probe_video()`が返す`duration`)をもとに0秒起点の整数秒インデックスを作り直し、欠測区間は直近の値で埋める(先頭欠測はffill不可のため最初の実測値でbfill)。`render_geotiff_track.py`も同じ関数を共用する（`render_overlay.py`から`probe_video`をimportして動画尺を取得）
 * 解像度: `video.output.resolution`が未指定の場合、通常動画は入力動画と同じ解像度を使うが、**Osmo 360(`.osv`)は魚眼ストリームが正方形で入力解像度をそのまま使うと不適切なアスペクト比になるため、既定で4K(3840x2160)にオーバライドする**（`scripts/render_overlay.py`の`RESOLUTION_360`）
 * 時刻表示: `datetime`ウィジェットの画面表示・一括処理時の出力ファイル名とも**JSTに変換してから使用する**（`scripts/render_overlay.py`の`gps_datetime_to_jst`）。**既知の不具合**: DJIのGPSDateTimeは名目上UTCのはずだが、サンプル2本(Osmo Action/Osmo 360の両方)をQuickTimeの`CreateDate`(コンテナ標準でUTC)およびファイル名(DJIの慣例でローカル/JST時刻)と突き合わせたところ、実際には真のUTCから9時間遅れた値(＝正しいJSTから18時間遅れた値)になっていることを確認した(カメラ側のタイムゾーン処理の不具合とみられる)。そのため単純なUTC+9ではなく、**+18時間で補正**してからJSTの壁時計時刻として扱っている（`GPS_DATETIME_TO_JST_CORRECTION_HOURS`）
 * サンプル動画: `output/overlay_sample.mov`（`sample_video/DJI_..._0073_D.MP4` + `config.example.yaml` から生成）
 * 既知の未調整点（今後の課題）: `position`/`datetime`ウィジェットのパネル高さが2行テキストに対して小さく見切れ気味、コンパスの方位数値ラベルがやや視認しにくい → `config.example.yaml`のサイズ調整やパネルデザインの改善余地あり
+* `--gpx`オプション（決定・実装済み）: `render_geotiff_track.py`と同じくGPXファイル(時刻付きtrkpt必須)を渡せるが、こちらは航跡線の描画ではなく、位置・進行方向・速度・日時のウィジェット表示そのものを**優先度1でGPX側の値に差し替える**用途(`scripts/render_overlay.py`の`apply_gpx_priority()`)。動画本体のDJIメタデータより高精度・広範囲(別デバイスでロギングした、動画の前後を含む航海記録)なGPXがある場合に使う想定
+  * 突き合わせは実時刻(UTC epoch秒)で行う: 動画のt=0が指す実時刻を、間引き前のテレメトリ先頭行の`gps_datetime`(`gps_datetime_to_utc()`でUTC化)から`sample_time`を差し引いて求め、`resample_to_video_seconds()`後の各フレーム(`_sec`)に加算して`_utc_sec`とする。GPX側も同様に各点の実時刻(UTC epoch秒)をキーにする
+  * GPXの記録範囲(先頭trkpt〜末尾trkptの時刻)に収まるフレームのみ「マッピングできた」とみなしGPX側の値(`lat`/`lon`/`gps_datetime`/`speed_kt_smooth`/`heading_deg_smooth`)を採用する。範囲外のフレームは従来通り動画本体のテレメトリにフォールバックする(何秒がGPX/動画どちらから来たかを標準エラー出力にログする)
+  * GPX側のテレメトリは`telemetry.load_telemetry_from_gpx()`(GPXの連続点から`compute_speed_heading()`で速度/進行方向を算出)を再利用。この関数と`load_gpx_track()`は元々`render_geotiff_track.py`にあったが、`render_overlay.py`との相互import(循環import)を避けるため`scripts/telemetry.py`に移動した(両スクリプトが依存関係のないtelemetry.pyから読み込む形に統一)
+  * テスト: `tests/test_render_overlay.py`(`apply_gpx_priority()`の優先/フォールバック境界を検証)
 
 ## オーバレイ設定（決定）
 
@@ -87,6 +93,38 @@ DJIのメタデータ（`dvtm_oq101.proto`）には加速度センサーのみ�
 * 代替策: GPSの進行方向（移動している区間の方位角）を「カメラ正面」の推定値として使用（`--heading-deg`で手動指定も可能）
 * 停泊中など船が動いていない区間では進行方向が推定できないため、その場合はnorth(0度)を暫定値としてフォールバックし、警告を出力する（サンプルの`landmarks_panorama.png`もこのケースに該当し、ラベルの方位は実際の見た目とズレている可能性がある）
 * 今後の改善案: 実際にはカメラの取り付け角度（船の進行方向に対するオフセット）も未知数のため、正確なラベル付けには手動キャリブレーション（既知のランドマークが写っているフレームで補正値を入力する等）が必要
+
+## GeoTIFF上への現在位置・進行方向マーク動画（決定・実装済み）
+
+GeoTIFF（地図・空撮画像）を背景に、GPSテレメトリから求めた現在位置と進行方向を赤い矢印でマークした動画を生成する機能。ダッシュボードオーバレイ(`render_overlay.py`)とは別の専用スクリプトとして実装した（あちらは背景透明で元動画に合成する前提だが、こちらは背景がGeoTIFF画像そのものであり合成対象ではないため、不透明な単体動画として扱うのが自然なため）。
+
+* 実装: `scripts/render_geotiff_track.py`
+* 対応GeoTIFF: `earth_studio_to_geotiff.py`と同じくEPSG:4326のみ。GeoTIFFタグを自前で読む（`ModelTransformationTag`＝回転あり、`ModelPixelScale`+`ModelTiepoint`＝北向き、の両方に対応）。GDAL/rasterioは使わずPillowのタグ読み取りのみで完結させている（`earth_studio_to_geotiff.py`の書き込み側と対称）
+* 位置変換: GeoTIFFのアフィン変換の逆行列で緯度経度→ピクセル座標を計算
+* 進行方向の矢印回転: 北向き以外(回転あり)のGeoTIFFでも正しい向きになるよう、コンパス方位をアフィン変換の線形部分の逆行列で画像上の回転角に変換している（経度1度の実距離が緯度で変わるため、東西成分はcos(緯度)で補正してから変換）
+* 矢印の見た目: `render_overlay.py`のコンパス針と同じ矢羽根型デザイン・同じ赤(`HEADING_ARROW_COLOR`)を再利用。大きさはGeoTIFFの短辺に対する%指定(`--arrow-size-pct`、デフォルト6%)
+* 矢印に加え、進行方向へ伸びる赤い点線(`draw_heading_line`、矢印と同色)も描画する。長さはGeoTIFFの短辺に対する%指定(`--heading-line-length-pct`、デフォルト20%)。停止中(円マーカーの場合)は進行方向が信頼できないため点線も描画しない
+* `--jpeg`オプション: 動画を出力せず、クリップ全体の平均位置(緯度経度の単純平均)・平均進行方向(循環平均、`heading_deg_smooth`の単位ベクトル平均)・平均速度でマーカーを1回だけ描いた静止画(JPEG)を1枚出力する(`render_jpeg()`)。動画の1fps化・タイムコード同期(`resample_to_video_seconds`)は複数フレームを並べるための仕組みで1枚出力には不要なため使わない。一括処理時のファイル名は動画ファイル名を含まず、開始時刻(JST)のみ(例: `20260610T130034.jpg`)
+* 停止中(速度が`STOPPED_SPEED_THRESHOLD_KT`＝0.1kt以下)は、GPS進行方向がノイズで大きくぶれ矢印の向きが信頼できないため、矢印の代わりに向きを持たない小さな円(`draw_stopped_marker`)で位置のみ表示する
+* 出力: 背景が不透明のため、他のダッシュボードオーバレイ(ProRes 4444)とは異なり通常のMP4(H.264/yuv420p)。1fps固定（GPS更新頻度に合わせる方針・元動画のタイムコードとの同期方法(`telemetry.py`の`resample_to_video_seconds()`)は`render_overlay.py`と同じ）
+* GPS軌跡がGeoTIFFの範囲外に出るフレームは矢印を描画せず警告のみ（全フレーム範囲外ならエラー終了）
+* ディレクトリ一括処理(`--input-dir`/`--output-dir`)にも対応（`render_overlay.py`と同じ方式）。同じGeoTIFFを背景に、ディレクトリ内の対象拡張子(`.mp4`/`.mov`/`.osv`)の動画をすべて処理する。出力ファイル名は`<元のファイル名>_geotiff_track_<動画開始時のGPS日時、JST>.mp4`（1本の処理が失敗しても残りは続行し、最後に失敗一覧を表示）
+* `--gpx`オプション（決定・実装済み）: GPXファイル(時刻付きtrkpt必須)を渡すと、そのGPXの航跡のうち**各フレームの時刻まで**の区間を黄色の折れ線(`GPX_TRACK_COLOR`、`draw_track()`)で背景に重ねて描く。動画本体のGPSテレメトリ(DJIメタデータ、クリップの尺分しかない)とは別に、より長い期間の航海記録(例: 別デバイスでロギングした1日分のGPXなど)を「現在地に至るまでの軌跡」として可視化する用途
+  * 時刻の突き合わせ: DJIの`GPSDateTime`生値は真のUTCより9時間遅れている(既知の不具合、上記の+18時間JST補正と同根)ため、`render_overlay.py`の`gps_datetime_to_utc()`(+9時間補正)で真のUTCに変換してからGPXの時刻(標準的にUTC)と比較する(`track_up_to()`)
+  * `--jpeg`時は複数フレームがないため、クリップ末尾(=動画の終了時刻)までの航跡を1回だけ描く
+  * GPXの名前空間はバージョン(1.0/1.1)により異なるためタグのローカル名のみで判定して読む(`load_gpx_track()`)。時刻なしのtrkptは対象外
+* `--time`オプション（決定・実装済み）: 動画本来の尺・タイムコード(t=0起点)ではなく、指定した実時刻(JST、`HHMMSS`形式)を起点に`--duration-seconds`(デフォルト60秒)分だけを切り出す。長時間の連続録画から任意の1分間を取り出す用途を想定
+  * 日付は指定できないため、その動画のテレメトリ先頭のGPS日時(JST)と同じ日付とみなす(`resolve_absolute_start_jst()`)
+  * フレームの並べ方は通常モード(`resample_to_video_seconds()`、動画のt=0起点)とは別に、実時刻(GPSDateTimeから求めたUTC秒)を基準に1秒刻みでリサンプルする`resample_to_absolute_seconds()`を用意した(欠測のffill/bfillという埋め方針は共通)。指定範囲が動画のテレメトリと全く重ならない場合はエラー終了する
+  * `--jpeg`と併用した場合は、クリップ全体ではなく指定した実時刻の範囲内の行だけ(`filter_by_absolute_window()`)を平均してマーカーを描く
+  * 出力動画には、指定した実時刻を起点とするQuickTime/MP4タイムコードトラックをffmpegの`-timecode`オプションで埋め込む(1fps固定のためフレーム部分は常に`:00`)。動画編集ソフトで読み込んだ際のタイムコード表示が指定した実時刻から始まるようにするため
+  * 出力ファイル名は`<動画/GPXの日付のJST日付>_<指定した--time>.mp4`(`YYMMDD_hhmmss.mp4`、例: `260610_130034.mp4`。`--jpeg`併用時は`.jpg`)。一括処理時は自動でこの名前になる。単一ファイル処理(`--output`)では、`--output`を明示指定すればそのファイル名を使うが、`--time`指定時は`--output`自体を省略でき、その場合はコマンドを実行したディレクトリにこの規則で自動生成する(`default_time_output_path()`)
+    * `make install`で導入されるラッパー(`util/bin_wrapper.sh.tmpl`)は、repoのvenvを使うために実行前にリポジトリのディレクトリへ`cd`する。そのため単純に`Path.cwd()`を使うと出力先がリポジトリのディレクトリになってしまう(既知の不具合として発覚・修正済み)。ラッパー側で元のディレクトリを環境変数`DASHBOARD_INVOKED_FROM`に退避するようにし、`default_time_output_path()`はそれを優先して使う(スクリプトを直接実行した場合は未設定なので`Path.cwd()`にフォールバックする)
+  * `resample_to_absolute_seconds()`は、GPXのサンプル間隔が動画のGPS(概ね毎秒更新)より疎で、切り出しウィンドウ内に実測値が1つも無いケースにも対応している(実測値のインデックスとウィンドウのインデックスを合流させてffill/bfillしてから、最後にウィンドウ分だけ取り出す)
+  * `--time`指定時は`--video`を省略できる(決定・実装済み)。その場合`--gpx`が必須になり、位置・進行方向・速度・日時のすべてを`--video`のDJIテレメトリの代わりにGPXから推定する(`load_telemetry_from_gpx()`。GPXの連続する点同士の距離・方位から`telemetry.compute_speed_heading()`を再利用して算出)。長時間の航海記録(GPX)の中から、対応するDJI動画クリップを用意していない任意の1分間だけを単体で切り出したい用途を想定
+    * 日付推定: `--video`使用時はテレメトリ先頭行の日付をそのまま使えばよいが(動画は数十分程度で日付をまたぐことが実質無いため)、GPXは複数日にまたがりうるため、GPXに含まれるJST日付それぞれについて指定時刻を試し、GPXの実測範囲(先頭〜末尾の時刻)に収まる日付を採用する(`resolve_absolute_start_jst_from_gpx()`)。該当日付が0件/複数件(同じ時刻が複数日にヒットする疎なGPX)の場合はエラー終了する
+    * `--video`省略時はバッチ処理(`--input-dir`/`--output-dir`)非対応(処理対象の動画ファイル群という概念自体が無いため)。単一ファイル出力(`--output`)のみ
+* テスト: `tests/test_render_geotiff_track.py`（座標変換・回転角計算・GPXパース・時刻フィルタ・`--time`関連(`parse_time_arg`/`resolve_absolute_start_jst`/`resolve_absolute_start_jst_from_gpx`/`load_telemetry_from_gpx`/`resample_to_absolute_seconds`/`filter_by_absolute_window`)の純粋関数のみを対象。`earth_studio_to_geotiff.py`が書き出した回転済み変換行列を読み戻して往復整合性も確認している）。`tests/test_telemetry.py`で`resample_to_video_seconds()`の同期ロジック(先頭欠測・途中欠測のケース含む)を検証
 
 ## 未決定事項（TODO）
 

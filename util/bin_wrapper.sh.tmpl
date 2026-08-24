@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Installed by `make install` (see Makefile). Resolves relative arguments
+# against the caller's original directory before cd-ing into the repo, so
+# that scripts needing repo-root-relative defaults (./config.example.yaml)
+# still work while user-supplied relative paths (video files, output paths)
+# resolve correctly regardless of where the wrapper is invoked from.
+# Uses the repo's venv Python since pycairo/PyYAML/etc. are installed there,
+# not in the system Python.
+set -e
+
+REPO_DIR="__REPO_DIR__"
+SCRIPT="__SCRIPT__"
+PYTHON="$REPO_DIR/venv/bin/python3"
+
+orig_dir="$(pwd)"
+args=()
+for a in "$@"; do
+    if [[ "$a" == -* || "$a" == /* ]]; then
+        args+=("$a")
+    elif [[ "$a" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        args+=("$a")
+    else
+        args+=("$orig_dir/$a")
+    fi
+done
+
+export DASHBOARD_INVOKED_FROM="$orig_dir"
+cd "$REPO_DIR" || exit 1
+exec "$PYTHON" "$REPO_DIR/$SCRIPT" "${args[@]}"

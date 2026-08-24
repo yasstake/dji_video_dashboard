@@ -32,6 +32,7 @@ pip install -r requirements.txt
 | `scripts/generate_start_map.py` | 動画開始地点をOpenSeaMap上にマーカー表示したHD静止画 | Action / Osmo 360 共通 |
 | `scripts/generate_landmark_panorama.py` | 開始地点から見える山・観光地にラベルを付けた360度パノラマ静止画 | **Osmo 360のみ** |
 | `scripts/earth_studio_to_geotiff.py` | Google Earth Studioの静止画をWGS 84 GeoTIFFへ変換 | 共通 |
+| `scripts/render_geotiff_track.py` | GeoTIFF(地図/空撮画像)上に現在位置・進行方向を赤い矢印でマークした動画を生成 | Action / Osmo 360 共通 |
 
 いずれも**動画への焼き込みはせず、別ファイルとして出力**します。動画編集ソフト側で元動画と合成してください（ダッシュボードオーバレイはアルファチャンネル付きのProRes 4444なので、透明部分を保持したまま重ねられます）。
 
@@ -59,6 +60,7 @@ python3 scripts/render_overlay.py <設定ファイル> --input-dir <入力ディ
 * 出力解像度・フレームレートは元動画に自動的に合わせる（`config.yaml`の`video.output.resolution/fps`で上書き可能）
 * `--smoothing-seconds`（デフォルト2.0秒）: 速度の移動平均の窓幅。ヨットの波揺れ・GPSノイズが気になる場合は大きくする
 * `--heading-smoothing-seconds`（デフォルト5.0秒）: 進行方向の移動平均の窓幅。進行方向は急に変わるものではないため速度より長め
+* `--gpx <GPXファイル>`: 位置・進行方向・速度・日時のウィジェット表示を、動画本体のGPSより優先度1でこのGPXの値に差し替える。より高精度・広範囲(動画の前後を含む)な航海記録(例: 別デバイスでロギングした1日分のGPX)がある場合に指定する。GPXの記録範囲外(時刻がGPXの先頭trkptより前 or 末尾trkptより後)でマッピングできないフレームは、従来通り動画本体のテレメトリにフォールバックする
 * 表示するウィジェットや位置・サイズは設定ファイル（後述）で変更できる
 
 ## 4. 開始地点マップ画像
@@ -151,7 +153,40 @@ python3 scripts/earth_studio_to_geotiff.py \
 > このコマンドは真俯瞰画像に限定した平面近似です。方位回転には対応しますが、
 > 傾いたカメラ、起伏の大きな地形や地球曲率による変形をオルソ補正するものではありません。
 
-## 8. 動作確認・既知の粗さ
+## 8. GeoTIFF上に現在位置・進行方向をマークした動画
+
+GeoTIFF(地図や空撮画像。`scripts/earth_studio_to_geotiff.py`で作ったものなど、EPSG:4326のもの)を
+背景に、GPSテレメトリから求めた現在位置と進行方向を赤い矢印でマークした動画(.mp4)を作ります。
+ダッシュボードオーバレイと違い背景が地図画像そのものなので、透明ではない単体の動画として出力します。
+
+```bash
+python3 scripts/render_geotiff_track.py <GeoTIFF> --video <元動画> --output <出力先.mp4>
+
+# 例
+python3 scripts/render_geotiff_track.py \
+  output/earth_studio_export.tif \
+  --video sample_video/DJI_20260610130037_0073_D.MP4 \
+  --output output/geotiff_track.mp4
+```
+
+* GeoTIFFが北向き(ModelPixelScale+ModelTiepoint)でも、`earth_studio_to_geotiff.py --heading-deg`で
+  回転させたもの(ModelTransformation)でも対応。矢印は画像の回転を考慮して正しい向きに回転する
+* `--smoothing-seconds`/`--heading-smoothing-seconds`: ダッシュボードオーバレイと同じ移動平均の窓幅指定(デフォルトも同じ)
+* `--arrow-size-pct`(デフォルト4): 矢印の大きさ。GeoTIFFの短辺に対する%で指定
+* GPS軌跡がGeoTIFFの範囲外に出るフレームは矢印を描画せず警告のみ出す(全フレームが範囲外ならエラー終了)
+* 出力は1fps固定(GPSの更新頻度に合わせているのはダッシュボードオーバレイと同じ理由)
+
+`--video`/`--output`の代わりに`--input-dir`/`--output-dir`を指定すると、ディレクトリ内の動画ファイル
+(`.mp4`/`.mov`/`.osv`)をすべて**同じGeoTIFF**を背景として一括処理します(ダッシュボードオーバレイの
+一括処理と同じ方式)。出力ファイル名は`<元のファイル名>_geotiff_track_<動画開始時のGPS日時、JST>.mp4`。
+1本の処理が失敗しても残りは続行し、最後に失敗一覧を表示します。
+
+```bash
+python3 scripts/render_geotiff_track.py output/earth_studio_export.tif \
+  --input-dir sample_video --output-dir output/geotiff_tracks
+```
+
+## 9. 動作確認・既知の粗さ
 
 このリポジトリのスクリプト・設定は`sample_video/`内の実サンプル（Osmo Action 5 Pro / Osmo 360）で動作確認済みです。あくまでサンプル実装のため、以下の点は未調整・未実装です（詳細は`CLAUDE.md`の「未決定事項」参照）。
 

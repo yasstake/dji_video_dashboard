@@ -6,8 +6,11 @@ DJI動画(djmdトラック)からexiftool経由でフレーム毎のGPSテレメ
 平均する(循環平均)。単純平均だと350度と10度の平均が180度になってしまうため。
 """
 import json
+import math
 import re
 import subprocess
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -127,6 +130,72 @@ def compute_speed_heading(df, smoothing_seconds=2.0, heading_smoothing_seconds=5
     df["speed_kt_smooth"] = df["speed_kt_raw"].rolling(speed_window, center=True, min_periods=1).mean()
     df["heading_deg_smooth"] = _circular_rolling_mean(df["heading_deg_raw"], heading_window)
     return df
+
+
+def resample_to_video_seconds(df, duration_seconds):
+    """テレメトリを、元動画のタイムコード(t=0起点)に同期した1秒刻みへリサンプルする。
+
+    GPS取得開始の遅延(起動直後はGPSが未ロック)や途中の欠測があると、
+    単純に取得できたサンプルを先頭から1fpsで並べただけでは、出力フレームNが
+    元動画のN秒目からずれてしまう(先頭が欠測なら丸ごとそのズレ分だけ後ろにシフトする)。
+    そのため0秒〜動画長(duration_seconds)の整数秒インデックスを動画側の尺で作り直し、
+    各秒に実測値があればそれを、欠測ならffill/bfill(先頭欠測は最初の実測値)で埋める。
+    """
+    df = df.copy()
+    df["_sec"] = df["sample_time"].astype(int)
+    per_sec = df.drop_duplicates("_sec", keep="first").set_index("_sec")
+    full_index = pd.RangeIndex(0, math.ceil(duration_seconds))
+    resampled = per_sec.reindex(full_index).ffill().bfill()
+    resampled.index.name = "_sec"
+    return resampled.reset_index()
+
+
+def load_gpx_track(path):
+    """GPXファイルからtrkpt(緯度・経度・時刻)を時刻昇順のリスト[(datetime(UTC), lat, lon), ...]で読む。
+
+    GPXのバージョンによって名前空間URIが異なる(1.0/1.1)ため、タグのローカル名のみで判定する。
+    時刻がないtrkptはこの機能では時刻で絞り込めないため読み飛ばす。
+    """
+    root = ET.parse(path).getroot()
+
+    def local(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    points = []
+    for trkpt in root.iter():
+        if local(trkpt.tag) != "trkpt":
+            continue
+        lat, lon = trkpt.get("lat"), trkpt.get("lon")
+        time_el = next((c for c in trkpt if local(c.tag) == "time"), None)
+        if lat is None or lon is None or time_el is None or not time_el.text:
+            continue
+        t = datetime.fromisoformat(time_el.text.replace("Z", "+00:00"))
+        t = t.astimezone(timezone.utc) if t.tzinfo else t.replace(tzinfo=timezone.utc)
+        points.append((t, float(lat), float(lon)))
+
+    points.sort(key=lambda p: p[0])
+    if not points:
+        raise ValueError(f"{path} に時刻付きのtrkptが見つかりません")
+    return points
+
+
+def load_telemetry_from_gpx(gpx_points, smoothing_seconds=2.0, heading_smoothing_seconds=5.0):
+    """GPXの航跡点から、DJI動画のテレメトリと同じ列構成(lat/lon/gps_datetime/speed_kt_smooth/
+    heading_deg_smooth)のDataFrameを作る。GPXの方が高精度・広範囲(動画の前後も含む)な場合に、
+    位置・進行方向・速度をGPXから推定するために使う(compute_speed_heading()を再利用)。
+
+    gps_datetime列は、既存コードがすべてrender_overlay.gps_datetime_to_utc()(生値に+9時間補正)
+    経由で読む前提のため、GPXの真のUTC時刻をそのまま文字列化せず-9時間した値を格納する
+    (DJIの生値と同じ「補正すれば真のUTCに戻る」形式に揃えている)。
+    """
+    times = [t for t, _, _ in gpx_points]
+    df = pd.DataFrame({
+        "sample_time": [(t - times[0]).total_seconds() for t in times],
+        "lat": [p[1] for p in gpx_points],
+        "lon": [p[2] for p in gpx_points],
+        "gps_datetime": [(t - timedelta(hours=9)).strftime("%Y:%m:%d %H:%M:%S") for t in times],
+    })
+    return compute_speed_heading(df, smoothing_seconds=smoothing_seconds, heading_smoothing_seconds=heading_smoothing_seconds)
 
 
 def load_telemetry(video_path, smoothing_seconds=2.0, heading_smoothing_seconds=5.0):

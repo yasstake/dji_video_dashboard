@@ -22,7 +22,7 @@ import cairo
 import numpy as np
 import yaml
 
-from telemetry import load_telemetry
+from telemetry import load_gpx_track, load_telemetry, load_telemetry_from_gpx, resample_to_video_seconds
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".osv"}
 
@@ -40,11 +40,19 @@ JST = timezone(timedelta(hours=9))
 GPS_DATETIME_TO_JST_CORRECTION_HOURS = 18
 
 
-def gps_datetime_to_jst(gps_datetime_str):
-    """exiftoolのGPSDateTime(生値、実際は真のUTCから9時間遅れている)をJSTのdatetimeに変換する"""
+def gps_datetime_to_utc(gps_datetime_str):
+    """exiftoolのGPSDateTime(生値)を真のUTCのdatetimeに変換する。
+
+    生値は真のUTCより9時間遅れている(=正しいJSTから18時間遅れ、CLAUDE.md記載の既知の不具合)ため、
+    +9時間補正する。GPXファイル(標準的にUTC)のtrkpt時刻との突き合わせにも使う。
+    """
     dt_naive = datetime.strptime(gps_datetime_str, "%Y:%m:%d %H:%M:%S")
-    dt_jst_naive = dt_naive + timedelta(hours=GPS_DATETIME_TO_JST_CORRECTION_HOURS)
-    return dt_jst_naive.replace(tzinfo=JST)
+    return (dt_naive + timedelta(hours=GPS_DATETIME_TO_JST_CORRECTION_HOURS - 9)).replace(tzinfo=timezone.utc)
+
+
+def gps_datetime_to_jst(gps_datetime_str):
+    """exiftoolのGPSDateTime(生値)をJSTのdatetimeに変換する"""
+    return gps_datetime_to_utc(gps_datetime_str).astimezone(JST)
 
 
 def is_360_video(path):
@@ -53,13 +61,15 @@ def is_360_video(path):
 
 def probe_video(path):
     out = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path],
+        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", path],
         capture_output=True, text=True, check=True,
     ).stdout
-    streams = json.loads(out)["streams"]
-    v = next(s for s in streams if s["codec_type"] == "video" and s.get("nb_frames"))
+    data = json.loads(out)
+    v = next(s for s in data["streams"] if s["codec_type"] == "video" and s.get("nb_frames"))
     num, den = v["r_frame_rate"].split("/")
-    return int(v["width"]), int(v["height"]), int(num), int(den)
+    # 動画本来のタイムコード(尺)。ストリーム側に無い場合はコンテナ全体のdurationで代替する
+    duration = float(v.get("duration") or data["format"]["duration"])
+    return int(v["width"]), int(v["height"]), int(num), int(den), duration
 
 
 def pct(v, base):
@@ -219,8 +229,47 @@ def start_timestamp_str(df):
     return dt_jst.strftime("%Y%m%dT%H%M%S")
 
 
-def render_video(video_path, config, output_path, df):
-    W, H, fps_num, fps_den = probe_video(str(video_path))
+def apply_gpx_priority(video_path, df, duration_seconds, gpx_points, smoothing_seconds, heading_smoothing_seconds):
+    """動画本来のタイムコードに同期した1秒刻みのテレメトリを作りつつ、GPX側にデータがある秒は
+    優先度1でGPX(gpx_points)の値に差し替える。GPXは動画本体のDJIメタデータより高精度かつ
+    動画の前後を含む航跡である一方、GPXの記録範囲外でマッピングできない秒は、従来通り
+    動画本来のテレメトリ(df)にフォールバックする。
+
+    突き合わせは実時刻(UTC epoch秒)で行う。動画のt=0が指す実時刻は、まだ間引く前のdfの
+    先頭行(実測GPS)のgps_datetime(UTC変換後)からsample_time(動画開始からの経過秒)を
+    差し引いて求める(GPS取得が動画開始より遅れて始まった場合を考慮)。
+    """
+    video_frames = resample_to_video_seconds(df, duration_seconds)
+    anchor_epoch = gps_datetime_to_utc(df.iloc[0]["gps_datetime"]).timestamp() - df.iloc[0]["sample_time"]
+    video_frames["_utc_sec"] = (anchor_epoch + video_frames["_sec"]).round().astype(int)
+
+    gpx_df = load_telemetry_from_gpx(
+        gpx_points, smoothing_seconds=smoothing_seconds, heading_smoothing_seconds=heading_smoothing_seconds,
+    )
+    gpx_df["_utc_sec"] = gpx_df["gps_datetime"].apply(lambda s: int(gps_datetime_to_utc(s).timestamp()))
+    gpx_per_sec = gpx_df.drop_duplicates("_utc_sec", keep="first").set_index("_utc_sec")
+    gpx_lo, gpx_hi = gpx_per_sec.index.min(), gpx_per_sec.index.max()
+
+    mapped_cols = ["lat", "lon", "gps_datetime", "speed_kt_smooth", "heading_deg_smooth"]
+    combined = gpx_per_sec.index.union(video_frames["_utc_sec"])
+    gpx_filled = gpx_per_sec.reindex(combined).sort_index().ffill().bfill()
+    gpx_at_frames = gpx_filled.loc[video_frames["_utc_sec"].to_numpy(), mapped_cols].reset_index(drop=True)
+
+    mappable = video_frames["_utc_sec"].between(gpx_lo, gpx_hi).to_numpy()
+    merged = video_frames.drop(columns="_utc_sec")
+    for col in mapped_cols:
+        merged.loc[mappable, col] = gpx_at_frames.loc[mappable, col].to_numpy()
+
+    print(
+        f"[{video_path.name}] GPX優先度1: {int(mappable.sum())}/{len(merged)}秒をGPXで置換"
+        f"(範囲外の{int((~mappable).sum())}秒は動画側のテレメトリにフォールバック)",
+        file=sys.stderr,
+    )
+    return merged
+
+
+def render_video(video_path, config, output_path, df, gpx_points=None, smoothing_seconds=2.0, heading_smoothing_seconds=5.0):
+    W, H, fps_num, fps_den, duration = probe_video(str(video_path))
     out_res = (config.get("video", {}) or {}).get("output", {}).get("resolution")
     if out_res:
         W, H = out_res["width"], out_res["height"]
@@ -228,10 +277,14 @@ def render_video(video_path, config, output_path, df):
         W, H = RESOLUTION_360
 
     # GPSの値は概ね1秒に1回しか更新されないため、動画本来のフレームレートで
-    # 描画する必要はない。1秒ごとに間引いてから固定1fpsで出力する
-    df = df.assign(_sec=df["sample_time"].astype(int)).drop_duplicates("_sec", keep="first").reset_index(drop=True)
+    # 描画する必要はない。1秒ごとに間引いた上で、元動画のタイムコード(t=0起点)に
+    # 同期するようリサンプルしてから固定1fpsで出力する
+    if gpx_points:
+        df = apply_gpx_priority(video_path, df, duration, gpx_points, smoothing_seconds, heading_smoothing_seconds)
+    else:
+        df = resample_to_video_seconds(df, duration)
 
-    print(f"[{video_path.name}] resolution={W}x{H} fps=1 (source={fps_num}/{fps_den})", file=sys.stderr)
+    print(f"[{video_path.name}] resolution={W}x{H} fps=1 duration={duration:.2f}s (source={fps_num}/{fps_den})", file=sys.stderr)
     widgets = config["widgets"]
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,6 +325,12 @@ def main():
     ap.add_argument("--output-dir", help="出力先ディレクトリ(一括処理。--input-dirと併用)")
     ap.add_argument("--smoothing-seconds", type=float, default=2.0, help="速度の移動平均の窓幅(秒)")
     ap.add_argument("--heading-smoothing-seconds", type=float, default=5.0, help="進行方向の移動平均の窓幅(秒)")
+    ap.add_argument(
+        "--gpx",
+        help="位置・進行方向・速度・日時を優先度1で採用するGPXファイル(時刻付きtrkpt必須)。"
+             "動画本体のDJIメタデータより高精度で、動画の前後を含む航跡を想定。"
+             "GPXの記録範囲外でマッピングできない秒は、従来通り動画本体のテレメトリにフォールバックする",
+    )
     args = ap.parse_args()
 
     batch = bool(args.input_dir or args.output_dir)
@@ -286,6 +345,7 @@ def main():
         ap.error("--video/--outputか、--input-dir/--output-dirのいずれかを指定してください")
 
     config = yaml.safe_load(open(args.config))
+    gpx_points = load_gpx_track(args.gpx) if args.gpx else None
 
     if single:
         video_path = Path(args.video)
@@ -294,7 +354,10 @@ def main():
             smoothing_seconds=args.smoothing_seconds,
             heading_smoothing_seconds=args.heading_smoothing_seconds,
         )
-        render_video(video_path, config, Path(args.output), df)
+        render_video(
+            video_path, config, Path(args.output), df,
+            gpx_points, args.smoothing_seconds, args.heading_smoothing_seconds,
+        )
         return
 
     input_dir = Path(args.input_dir)
@@ -312,7 +375,10 @@ def main():
                 heading_smoothing_seconds=args.heading_smoothing_seconds,
             )
             output_path = output_dir / f"{video_path.stem}_overlay_{start_timestamp_str(df)}.mov"
-            render_video(video_path, config, output_path, df)
+            render_video(
+                video_path, config, output_path, df,
+                gpx_points, args.smoothing_seconds, args.heading_smoothing_seconds,
+            )
         except Exception as e:
             print(f"[{video_path.name}] failed: {e}", file=sys.stderr)
             failed.append(video_path.name)
