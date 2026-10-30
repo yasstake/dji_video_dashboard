@@ -13,6 +13,7 @@ pycairoが最速だったため(pycairo 0.47ms/frame, Pillow 1.75ms/frame, OpenC
 import argparse
 import json
 import math
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -50,9 +51,132 @@ def gps_datetime_to_utc(gps_datetime_str):
     return (dt_naive + timedelta(hours=GPS_DATETIME_TO_JST_CORRECTION_HOURS - 9)).replace(tzinfo=timezone.utc)
 
 
+def utc_to_gps_datetime(true_utc):
+    """真のUTC時刻をDJIのGPSDateTime生値の文字列表現に変換する(gps_datetime_to_utcの逆)"""
+    raw = true_utc.astimezone(timezone.utc) - timedelta(hours=GPS_DATETIME_TO_JST_CORRECTION_HOURS - 9)
+    return raw.strftime("%Y:%m:%d %H:%M:%S")
+
+
 def gps_datetime_to_jst(gps_datetime_str):
     """exiftoolのGPSDateTime(生値)をJSTのdatetimeに変換する"""
     return gps_datetime_to_utc(gps_datetime_str).astimezone(JST)
+
+
+# GPS_DATETIME_TO_JST_CORRECTION_HOURSはサンプル2本から逆算した経験則のため、
+# 別の機種/ファームウェアでは成立しない可能性がある。動画ファイル自体の生成時刻
+# (OSが記録した時刻)と突き合わせて、補正後のGPS時刻が明らかにおかしい場合に検知する。
+# st_birthtime(macOS)はファイル名の埋め込み時刻と秒単位で一致するほど精度が高いことを
+# 実データで確認済みのため、閾値は緩くしすぎない(6h等では実際の不具合を見逃す)。
+# 実例: GPS未ロックのままGPSDateTimeが全フレーム同一値に固着したクリップで、
+# 補正後のGPS時刻とファイル生成時刻の差が約57分になるケースを検知できる必要がある。
+START_TIME_SANITY_MAX_DIFF_HOURS = 0.25
+
+
+# DJI/Osmoのファイル名慣例(<PREFIX>_YYYYMMDDHHMMSS_連番_D.拡張子、ローカル/JST時刻)から
+# 撮影開始時刻を推定するための正規表現。連番(4桁)と誤マッチしないよう14桁限定でマッチさせる。
+FILENAME_TIMESTAMP_RE = re.compile(r"(\d{14})")
+
+
+def _file_generation_time_jst(video_path):
+    """動画ファイル自体の生成時刻をJSTで返す。(dt_jst, is_start_time)のタプル。
+
+    可能ならst_birthtime(=撮影開始時刻。ファイル名の埋め込み時刻と秒単位で一致するほど精度が
+    高いことを実データで確認済み)、無ければst_mtime(=撮影終了時刻)を使う。取得できなければ
+    (None, False)を返す。
+    """
+    try:
+        stat = Path(video_path).stat()
+    except OSError:
+        return None, False
+    birthtime = getattr(stat, "st_birthtime", None)
+    if birthtime:
+        return datetime.fromtimestamp(birthtime, tz=JST), True
+    return datetime.fromtimestamp(stat.st_mtime, tz=JST), False
+
+
+def _gps_file_diff_hours(df, file_dt_jst):
+    """GPS開始/終了時刻(既知の不具合を補正済み)のうち、ファイル生成時刻に近い方との差(時間)。
+    GPS開始/終了時刻のどちらかにファイル生成時刻が近ければ許容する(動画が長時間でも誤検知しないため)。
+    """
+    gps_start_jst = gps_datetime_to_jst(df.iloc[0]["gps_datetime"])
+    gps_end_jst = gps_datetime_to_jst(df.iloc[-1]["gps_datetime"])
+    return min(
+        abs((gps_start_jst - file_dt_jst).total_seconds()),
+        abs((gps_end_jst - file_dt_jst).total_seconds()),
+    ) / 3600
+
+
+def check_start_time_sanity(video_path, df, max_diff_hours=START_TIME_SANITY_MAX_DIFF_HOURS):
+    """動画のGPS時刻(既知の不具合を補正済み)と、動画ファイル自体の生成時刻を突き合わせ、
+    極端な差があれば標準エラー出力に警告する。
+
+    GPS_DATETIME_TO_JST_CORRECTION_HOURSの補正が特定の機種/ファームウェア/個体で成立せず、
+    開始時刻が大きくずれるケースを早期に検知するためのセーフガード。
+    このチェックだけではGPS/ファイルのどちらが正しいかは判定できないため、処理は止めず警告に留める。
+    """
+    file_dt_jst, _ = _file_generation_time_jst(video_path)
+    if file_dt_jst is None:
+        return
+    diff_hours = _gps_file_diff_hours(df, file_dt_jst)
+    if diff_hours > max_diff_hours:
+        gps_start_jst = gps_datetime_to_jst(df.iloc[0]["gps_datetime"])
+        gps_end_jst = gps_datetime_to_jst(df.iloc[-1]["gps_datetime"])
+        print(
+            f"[{Path(video_path).name}] 警告: 動画のGPS時刻(開始 {gps_start_jst:%Y-%m-%d %H:%M:%S} JST 〜 "
+            f"終了 {gps_end_jst:%Y-%m-%d %H:%M:%S} JST)と、ファイルの生成時刻"
+            f"({file_dt_jst:%Y-%m-%d %H:%M:%S} JST)の差が{diff_hours:.1f}時間あります。"
+            f"GPSDateTimeの時刻補正(+{GPS_DATETIME_TO_JST_CORRECTION_HOURS}h)がこのファイルでは"
+            "成立していない可能性があるため、開始時刻を確認してください。",
+            file=sys.stderr,
+        )
+
+
+def infer_start_time_from_filename(video_path):
+    """DJI/Osmoのファイル名慣例(<PREFIX>_YYYYMMDDHHMMSS_連番_D.拡張子、ローカル/JST時刻)から
+    撮影開始時刻を推定する。マッチしない/日時としてパースできない場合はNoneを返す。
+    """
+    m = FILENAME_TIMESTAMP_RE.search(Path(video_path).stem)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y%m%d%H%M%S").replace(tzinfo=JST)
+    except ValueError:
+        return None
+
+
+def resolve_reliable_start_utc(video_path, df, max_diff_hours=START_TIME_SANITY_MAX_DIFF_HOURS):
+    """動画のtelemetry先頭行(df.iloc[0])が指す実時刻をUTCで返す(--gpxとの実時刻突き合わせに使う)。
+
+    通常はGPSDateTime(既知の不具合を補正済み)をそのまま使うが、check_start_time_sanity()と
+    同じ基準でファイル生成時刻と乖離が大きい場合は、GPSメタデータ自体が壊れている
+    (GPS未ロックで値が固着する等、CLAUDE.md記載の実例)と判断し、ファイル名(DJI/Osmoの命名規則)、
+    それも無理ならファイルの生成時刻(st_birthtime優先。無ければst_mtimeは撮影終了時刻のため、
+    動画長を差し引いて開始時刻を逆算する)から推定した時刻にフォールバックする。
+    GPX側は本体のGPSより信頼できる前提のため、動画側のGPS時刻が壊れていてもGPXとの
+    マッピングだけは救えるようにするための処置。
+    """
+    gps_start_utc = gps_datetime_to_utc(df.iloc[0]["gps_datetime"])
+    file_dt_jst, is_start_time = _file_generation_time_jst(video_path)
+    if file_dt_jst is None or _gps_file_diff_hours(df, file_dt_jst) <= max_diff_hours:
+        return gps_start_utc
+
+    fallback_start_jst = infer_start_time_from_filename(video_path)
+    source = "ファイル名"
+    if fallback_start_jst is None:
+        if is_start_time:
+            fallback_start_jst = file_dt_jst
+        else:
+            duration = float(df.iloc[-1]["sample_time"]) - float(df.iloc[0]["sample_time"])
+            fallback_start_jst = file_dt_jst - timedelta(seconds=duration)
+        source = "ファイルの生成時刻"
+    print(
+        f"[{Path(video_path).name}] 警告: GPSDateTimeがファイル生成時刻と大きく乖離しているため信頼できないと判断し、"
+        f"時刻表示および--gpxとの突き合わせに使う開始時刻を{source}から推定した"
+        f"{fallback_start_jst:%Y-%m-%d %H:%M:%S} JST(GPS由来は{gps_start_utc.astimezone(JST):%Y-%m-%d %H:%M:%S} JST)"
+        "にフォールバックします。",
+        file=sys.stderr,
+    )
+    return fallback_start_jst.astimezone(timezone.utc)
 
 
 def is_360_video(path):
@@ -229,6 +353,28 @@ def start_timestamp_str(df):
     return dt_jst.strftime("%Y%m%dT%H%M%S")
 
 
+def video_anchor_epoch(video_path, df):
+    """動画のt=0が指す実時刻(UTC epoch秒)を返す。間引く前のdfの先頭行(実測GPS)の開始時刻から
+    sample_time(動画開始からの経過秒)を差し引いて求める(GPS取得が動画開始より遅れて始まった場合を考慮)。
+    """
+    return resolve_reliable_start_utc(video_path, df).timestamp() - df.iloc[0]["sample_time"]
+
+
+def assign_frame_datetimes(frames, anchor_epoch):
+    """1秒刻みにリサンプルした各フレームのgps_datetimeを、動画t=0の実時刻+フレーム秒数で振り直す。
+
+    リサンプル時の欠測埋め(ffill)のままだと、GPSの欠測区間や記録間隔が数秒おきのGPXでは
+    同じ時刻が数秒続いてしまい、時刻表示が毎秒更新されない。時刻は位置と違い
+    フレーム番号から正確に決まるため、実測値ではなく計算値を使う。
+    """
+    frames = frames.copy()
+    frames["gps_datetime"] = [
+        utc_to_gps_datetime(datetime.fromtimestamp(round(anchor_epoch + sec), tz=timezone.utc))
+        for sec in frames["_sec"]
+    ]
+    return frames
+
+
 def apply_gpx_priority(video_path, df, duration_seconds, gpx_points, smoothing_seconds, heading_smoothing_seconds):
     """動画本来のタイムコードに同期した1秒刻みのテレメトリを作りつつ、GPX側にデータがある秒は
     優先度1でGPX(gpx_points)の値に差し替える。GPXは動画本体のDJIメタデータより高精度かつ
@@ -236,11 +382,13 @@ def apply_gpx_priority(video_path, df, duration_seconds, gpx_points, smoothing_s
     動画本来のテレメトリ(df)にフォールバックする。
 
     突き合わせは実時刻(UTC epoch秒)で行う。動画のt=0が指す実時刻は、まだ間引く前のdfの
-    先頭行(実測GPS)のgps_datetime(UTC変換後)からsample_time(動画開始からの経過秒)を
-    差し引いて求める(GPS取得が動画開始より遅れて始まった場合を考慮)。
+    先頭行(実測GPS)の開始時刻(UTC変換後)からsample_time(動画開始からの経過秒)を
+    差し引いて求める(GPS取得が動画開始より遅れて始まった場合を考慮)。開始時刻は
+    resolve_reliable_start_utc()で求めるため、GPSDateTime自体が壊れている場合は
+    ファイル名/ファイル生成時刻からの推定値に自動フォールバックする。
     """
     video_frames = resample_to_video_seconds(df, duration_seconds)
-    anchor_epoch = gps_datetime_to_utc(df.iloc[0]["gps_datetime"]).timestamp() - df.iloc[0]["sample_time"]
+    anchor_epoch = video_anchor_epoch(video_path, df)
     video_frames["_utc_sec"] = (anchor_epoch + video_frames["_sec"]).round().astype(int)
 
     gpx_df = load_telemetry_from_gpx(
@@ -250,7 +398,7 @@ def apply_gpx_priority(video_path, df, duration_seconds, gpx_points, smoothing_s
     gpx_per_sec = gpx_df.drop_duplicates("_utc_sec", keep="first").set_index("_utc_sec")
     gpx_lo, gpx_hi = gpx_per_sec.index.min(), gpx_per_sec.index.max()
 
-    mapped_cols = ["lat", "lon", "gps_datetime", "speed_kt_smooth", "heading_deg_smooth"]
+    mapped_cols = ["lat", "lon", "speed_kt_smooth", "heading_deg_smooth"]
     combined = gpx_per_sec.index.union(video_frames["_utc_sec"])
     gpx_filled = gpx_per_sec.reindex(combined).sort_index().ffill().bfill()
     gpx_at_frames = gpx_filled.loc[video_frames["_utc_sec"].to_numpy(), mapped_cols].reset_index(drop=True)
@@ -265,7 +413,7 @@ def apply_gpx_priority(video_path, df, duration_seconds, gpx_points, smoothing_s
         f"(範囲外の{int((~mappable).sum())}秒は動画側のテレメトリにフォールバック)",
         file=sys.stderr,
     )
-    return merged
+    return assign_frame_datetimes(merged, anchor_epoch)
 
 
 def render_video(video_path, config, output_path, df, gpx_points=None, smoothing_seconds=2.0, heading_smoothing_seconds=5.0):
@@ -282,7 +430,7 @@ def render_video(video_path, config, output_path, df, gpx_points=None, smoothing
     if gpx_points:
         df = apply_gpx_priority(video_path, df, duration, gpx_points, smoothing_seconds, heading_smoothing_seconds)
     else:
-        df = resample_to_video_seconds(df, duration)
+        df = assign_frame_datetimes(resample_to_video_seconds(df, duration), video_anchor_epoch(video_path, df))
 
     print(f"[{video_path.name}] resolution={W}x{H} fps=1 duration={duration:.2f}s (source={fps_num}/{fps_den})", file=sys.stderr)
     widgets = config["widgets"]
@@ -354,6 +502,7 @@ def main():
             smoothing_seconds=args.smoothing_seconds,
             heading_smoothing_seconds=args.heading_smoothing_seconds,
         )
+        check_start_time_sanity(video_path, df)
         render_video(
             video_path, config, Path(args.output), df,
             gpx_points, args.smoothing_seconds, args.heading_smoothing_seconds,
@@ -374,6 +523,7 @@ def main():
                 smoothing_seconds=args.smoothing_seconds,
                 heading_smoothing_seconds=args.heading_smoothing_seconds,
             )
+            check_start_time_sanity(video_path, df)
             output_path = output_dir / f"{video_path.stem}_overlay_{start_timestamp_str(df)}.mov"
             render_video(
                 video_path, config, output_path, df,

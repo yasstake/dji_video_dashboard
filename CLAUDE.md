@@ -42,6 +42,12 @@ Adobe After Effectsは使わず、Pythonコードでオーバレイを生成す�
 * **元動画のタイムコードとの同期**（決定・実装済み）: 出力フレームNは常に元動画のN秒目に対応させる必要がある（動画編集ソフトでt=0から重ねる前提のため）。素朴にテレメトリを取得できた順に1fps化すると、GPS未ロックによる先頭欠測や途中の欠測があった場合、出力の先頭フレームがずれて全体がシフトしてしまう不具合があったため、`scripts/telemetry.py`の`resample_to_video_seconds()`で対応: ffprobeで取得した動画本来の尺(`render_overlay.py`の`probe_video()`が返す`duration`)をもとに0秒起点の整数秒インデックスを作り直し、欠測区間は直近の値で埋める(先頭欠測はffill不可のため最初の実測値でbfill)。`render_geotiff_track.py`も同じ関数を共用する（`render_overlay.py`から`probe_video`をimportして動画尺を取得）
 * 解像度: `video.output.resolution`が未指定の場合、通常動画は入力動画と同じ解像度を使うが、**Osmo 360(`.osv`)は魚眼ストリームが正方形で入力解像度をそのまま使うと不適切なアスペクト比になるため、既定で4K(3840x2160)にオーバライドする**（`scripts/render_overlay.py`の`RESOLUTION_360`）
 * 時刻表示: `datetime`ウィジェットの画面表示・一括処理時の出力ファイル名とも**JSTに変換してから使用する**（`scripts/render_overlay.py`の`gps_datetime_to_jst`）。**既知の不具合**: DJIのGPSDateTimeは名目上UTCのはずだが、サンプル2本(Osmo Action/Osmo 360の両方)をQuickTimeの`CreateDate`(コンテナ標準でUTC)およびファイル名(DJIの慣例でローカル/JST時刻)と突き合わせたところ、実際には真のUTCから9時間遅れた値(＝正しいJSTから18時間遅れた値)になっていることを確認した(カメラ側のタイムゾーン処理の不具合とみられる)。そのため単純なUTC+9ではなく、**+18時間で補正**してからJSTの壁時計時刻として扱っている（`GPS_DATETIME_TO_JST_CORRECTION_HOURS`）
+* **時刻表示は毎秒計算値で更新**（決定・実装済み）: `datetime`ウィジェットの時刻は、各フレームの実測`gps_datetime`(リサンプル時に欠測をffillした値)ではなく、動画t=0の実時刻(`video_anchor_epoch()`、`resolve_reliable_start_utc()`ベース)＋フレーム秒数から計算して振り直す(`render_overlay.py`の`assign_frame_datetimes()`、`--gpx`の有無によらず適用)。ffill値のままだと、GPSの欠測区間や記録間隔が数秒おきのGPXで時刻が数秒止まる/飛ぶ不具合があったため
+* **開始時刻の妥当性チェック**（決定・実装済み）: 上記の+18h補正はサンプル2本から逆算した経験則のため、別の機種/ファームウェア/個体では成立せず開始時刻が大きくずれる可能性がある。そのため`render_overlay.py`の`check_start_time_sanity()`で、補正後のGPS時刻(動画の開始〜終了)と動画ファイル自体の生成時刻(可能なら`st_birthtime`、無ければ`st_mtime`)を突き合わせ、両者の差が既定15分(`START_TIME_SANITY_MAX_DIFF_HOURS`＝0.25h)を超える場合に標準エラー出力へ警告する(処理は止めない)。`render_overlay.py`/`generate_start_map.py`/`generate_landmark_panorama.py`/`render_geotiff_track.py`の全スクリプトで、動画ファイルを読み込む箇所(単一/一括処理いずれも)から共通で呼び出す(`render_geotiff_track.py`の`--time`+`--gpx`のみで`--video`を省略するモードは動画ファイルが無いため対象外)。
+  * 閾値の根拠: `st_birthtime`(macOS)はファイル名に埋め込まれた撮影開始時刻と秒単位で一致するほど精度が高いことを実データで確認済み。一方で実際に、GPS未ロックのまま`GPSDateTime`が全フレーム同一値に固着し、補正後のGPS時刻がファイル生成時刻から約57分ずれた実クリップ(`DJI_20260612120048_0170_D.MP4`)を発見しており、この種の不具合を確実に検知できるよう閾値は緩めすぎない値(6時間ではなく15分)にしている
+  * この場合の根本原因は+18h補正の誤りではなく、**GPS自体が測位できずGPSDateTimeが起動/前回ロック時の値のまま更新されなかったこと**(緯度経度も動画全体で1点に固着していることから裏付けられる)
+  * `--gpx`使用時の自動フォールバック（決定・実装済み）: 上記のケースでは動画本体のGPSDateTimeが壊れているため、GPXとの実時刻突き合わせ(GPXは動画本体より信頼できる前提)がそもそも狂ってしまう。そこで`render_overlay.py`の`resolve_reliable_start_utc()`で、`check_start_time_sanity()`と同じ基準でGPSDateTimeとファイル生成時刻の乖離を検知した場合、GPSDateTimeの代わりに**ファイル名(DJI/Osmoの命名規則`<PREFIX>_YYYYMMDDHHMMSS_連番_D.拡張子`、ローカル/JST時刻、`infer_start_time_from_filename()`)**、それも解析できなければ**ファイルの生成時刻**(`st_birthtime`優先。撮影開始時刻に一致するためそのまま使う。無ければ`st_mtime`は撮影終了時刻のため動画長を差し引いて開始時刻を逆算する)から推定した時刻にフォールバックして`--gpx`との突き合わせに使う(処理は止めず標準エラー出力に警告のみ)。`render_overlay.py`の`apply_gpx_priority()`、`generate_start_map.py`/`generate_landmark_panorama.py`のGPX開始地点上書き、`render_geotiff_track.py`の`render_video()`/`render_jpeg()`の航跡カットオフ時刻(`anchor_epoch`引数)で使う。`render_geotiff_track.py`の`--video`省略(gpx_only)モードはGPXそのものがテレメトリ源のため対象外
+  * テスト: `tests/test_render_overlay.py`
 * サンプル動画: `output/overlay_sample.mov`（`sample_video/DJI_..._0073_D.MP4` + `config.example.yaml` から生成）
 * 既知の未調整点（今後の課題）: `position`/`datetime`ウィジェットのパネル高さが2行テキストに対して小さく見切れ気味、コンパスの方位数値ラベルがやや視認しにくい → `config.example.yaml`のサイズ調整やパネルデザインの改善余地あり
 * `--gpx`オプション（決定・実装済み）: `render_geotiff_track.py`と同じくGPXファイル(時刻付きtrkpt必須)を渡せるが、こちらは航跡線の描画ではなく、位置・進行方向・速度・日時のウィジェット表示そのものを**優先度1でGPX側の値に差し替える**用途(`scripts/render_overlay.py`の`apply_gpx_priority()`)。動画本体のDJIメタデータより高精度・広範囲(別デバイスでロギングした、動画の前後を含む航海記録)なGPXがある場合に使う想定
@@ -71,6 +77,8 @@ Adobe After Effectsは使わず、Pythonコードでオーバレイを生成す�
   * タイルサーバ利用規約に配慮し、連絡先入りUser-Agentを付与、動画1本につき1回のみ取得
   * サンプル出力: `output/start_position_map.png`（積丹町付近、両カメラのサンプルで動作確認済み）
   * 既知の制約: `config.example.yaml`の`outputs.start_position_map.source`が`openstreetmap`/`gsi`の場合は未実装（エラー終了）。ズームレベルは`--zoom`引数（デフォルト13）
+  * ディレクトリ一括処理（決定・実装済み）: `--input-dir`/`--output-dir`にも対応（`render_overlay.py`と同じ方式、対象拡張子は`render_overlay.VIDEO_EXTENSIONS`を共用）。出力ファイル名は`<元のファイル名>_start_map_<動画開始時のGPS日時、JST>.png`（`--gpx`はこの場合も動画1本ごとにその開始時刻で個別にマッチングする。1本の処理が失敗しても残りは続行し、最後に失敗一覧を表示）
+  * `--gpx`オプション（決定・実装済み）: 開始地点の緯度経度を、動画本体のGPSより高精度・広範囲なGPXの値で上書きする（`--video`と併用必須。基準となる開始時刻を動画側のGPS日時から得る必要があるため）。動画開始時刻（`render_overlay.gps_datetime_to_utc()`でUTC化）をGPXの前後2点で線形補間する`telemetry.interpolate_gpx_latlon()`を使用。動画開始時刻がGPXの記録範囲外の場合は動画側のGPSにフォールバックし警告を出力する
 
 ## 「周りに何が見えるか」機能（決定・実装済み）
 
@@ -85,6 +93,8 @@ Adobe After Effectsは使わず、Pythonコードでオーバレイを生成す�
   * 合成版(`<name>.png`)、写真のみ(`<name>_photo.png`)、**ラベルのみの透明背景版**(`<name>_labels.png`) — ダッシュボードオーバレイと同様、ラベルレイヤーを動画編集ソフト側で自由に重ねられるようにするため
   * **通常の2D地図(北が上)にランドマークをプロットした版**(`<name>_map.png`) — `scripts/generate_start_map.py`のタイル取得処理を再利用（`build_map_canvas`を共通化）。パノラマ版と違いカメラの絶対方位に依存しないため、方位推定が信頼できない場合（停泊中など）でも正確な位置関係を確認できる。ズームは候補地までの最大距離から自動算出
 * サンプル出力: `output/landmarks_panorama*.png`（小樽港のサンプルで実データ検証済み。小樽オルゴール堂、天狗山などの実在する地物が、パノラマ・2D地図の両方で正しい距離・方位/位置に表示された）
+* `--gpx`オプション（決定・実装済み）: `generate_start_map.py`と同じ用途・実装（`telemetry.interpolate_gpx_latlon()`）で、ランドマーク検索の中心となる開始地点の緯度経度をGPXの値で上書きする。標高(`alt`)はGPXに含まれないため引き続き動画側の値を使う。方位推定(`estimate_front_heading`)はGPX非対応のまま（動画本体のGPS進行方向 or `--heading-deg`のみ）
+* ディレクトリ一括処理（決定・実装済み）: `--input-dir`/`--output-dir`にも対応（`render_overlay.py`と同じ方式）。対象拡張子は`.osv`のみ（Osmo 360専用機能のため、`render_overlay.VIDEO_EXTENSIONS`の`.mp4`/`.mov`は対象外）。出力ファイル名は`<元のファイル名>_landmarks_panorama_<動画開始時のGPS日時、JST>.png`（+ `_photo`/`_labels`/`_map`）。1本の処理が失敗しても残りは続行し、最後に失敗一覧を表示
 
 ### 既知の重大な制約: カメラの絶対方位が不明
 
@@ -124,7 +134,7 @@ GeoTIFF（地図・空撮画像）を背景に、GPSテレメトリから求め�
   * `--time`指定時は`--video`を省略できる(決定・実装済み)。その場合`--gpx`が必須になり、位置・進行方向・速度・日時のすべてを`--video`のDJIテレメトリの代わりにGPXから推定する(`load_telemetry_from_gpx()`。GPXの連続する点同士の距離・方位から`telemetry.compute_speed_heading()`を再利用して算出)。長時間の航海記録(GPX)の中から、対応するDJI動画クリップを用意していない任意の1分間だけを単体で切り出したい用途を想定
     * 日付推定: `--video`使用時はテレメトリ先頭行の日付をそのまま使えばよいが(動画は数十分程度で日付をまたぐことが実質無いため)、GPXは複数日にまたがりうるため、GPXに含まれるJST日付それぞれについて指定時刻を試し、GPXの実測範囲(先頭〜末尾の時刻)に収まる日付を採用する(`resolve_absolute_start_jst_from_gpx()`)。該当日付が0件/複数件(同じ時刻が複数日にヒットする疎なGPX)の場合はエラー終了する
     * `--video`省略時はバッチ処理(`--input-dir`/`--output-dir`)非対応(処理対象の動画ファイル群という概念自体が無いため)。単一ファイル出力(`--output`)のみ
-* テスト: `tests/test_render_geotiff_track.py`（座標変換・回転角計算・GPXパース・時刻フィルタ・`--time`関連(`parse_time_arg`/`resolve_absolute_start_jst`/`resolve_absolute_start_jst_from_gpx`/`load_telemetry_from_gpx`/`resample_to_absolute_seconds`/`filter_by_absolute_window`)の純粋関数のみを対象。`earth_studio_to_geotiff.py`が書き出した回転済み変換行列を読み戻して往復整合性も確認している）。`tests/test_telemetry.py`で`resample_to_video_seconds()`の同期ロジック(先頭欠測・途中欠測のケース含む)を検証
+* テスト: `tests/test_render_geotiff_track.py`（座標変換・回転角計算・GPXパース・時刻フィルタ・`--time`関連(`parse_time_arg`/`resolve_absolute_start_jst`/`resolve_absolute_start_jst_from_gpx`/`load_telemetry_from_gpx`/`resample_to_absolute_seconds`/`filter_by_absolute_window`)の純粋関数のみを対象。`earth_studio_to_geotiff.py`が書き出した回転済み変換行列を読み戻して往復整合性も確認している）。`tests/test_telemetry.py`で`resample_to_video_seconds()`の同期ロジック(先頭欠測・途中欠測のケース含む)と`interpolate_gpx_latlon()`(前後点の線形補間・範囲外でNoneを返すこと)を検証
 
 ## 未決定事項（TODO）
 

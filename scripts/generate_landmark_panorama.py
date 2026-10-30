@@ -23,7 +23,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 from generate_start_map import build_map_canvas, latlon_to_world_pixel, draw_marker
 from landmarks import find_visible_landmarks
-from telemetry import extract_frames, compute_speed_heading
+from render_overlay import check_start_time_sanity, resolve_reliable_start_utc, start_timestamp_str
+from telemetry import extract_frames, compute_speed_heading, interpolate_gpx_latlon, load_gpx_track
+
+OSV_EXTENSION = ".osv"  # Osmo 360のOSVファイルのみが対象(Osmo Actionは360度映像を持たないため非対応)
 
 EQUIRECT_W, EQUIRECT_H = 3840, 1920
 FISHEYE_FOV = 190  # Osmo 360のレンズ画角は公称値が無いため、実サンプルで見た目が自然だった値を採用
@@ -175,50 +178,107 @@ def save_landmark_map(lat, lon, candidates, out_path, user_agent, zoom=None):
     canvas.save(out_path)
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Osmo 360動画の開始地点で周辺ランドマーク付きパノラマ画像を生成する(Osmo 360専用)")
-    ap.add_argument("video", help="Osmo 360のOSVファイル")
-    ap.add_argument("output", help="出力PNGパス(写真+ラベル合成版)。"
-                                    "同じ場所に '_photo'(写真のみ)・'_labels'(ラベルのみ透明背景)も同時出力する")
-    ap.add_argument("--heading-deg", type=float, default=None,
-                     help="カメラ正面の絶対方位(度、北=0)。省略時はGPS進行方向から推定を試みる")
-    ap.add_argument("--user-agent", default="dashboard-overlay-project/0.1 (contact: yass@takibi.net)",
-                     help="2D地図生成時のタイルサーバ向けUser-Agent")
-    args = ap.parse_args()
-
-    out_path = Path(args.output)
+def render_landmark_panorama(video_path, out_path, df, heading_deg_arg, gpx_points, user_agent):
+    """1本のOsmo 360動画について、パノラマ4ファイル(合成版/写真/ラベル/2D地図)を出力する。
+    dfは呼び出し側で抽出済みのテレメトリ(バッチ処理時にファイル名決定と共用するため引数で受け取る)"""
+    label = video_path.name
+    check_start_time_sanity(video_path, df)
     photo_path = out_path.with_name(f"{out_path.stem}_photo{out_path.suffix}")
     labels_path = out_path.with_name(f"{out_path.stem}_labels{out_path.suffix}")
     map_path = out_path.with_name(f"{out_path.stem}_map{out_path.suffix}")
 
-    df = extract_frames(args.video)
     lat, lon, alt = float(df.iloc[0]["lat"]), float(df.iloc[0]["lon"]), float(df.iloc[0]["alt"])
+    if gpx_points:
+        start_utc = resolve_reliable_start_utc(video_path, df)
+        gpx_latlon = interpolate_gpx_latlon(gpx_points, start_utc)
+        if gpx_latlon:
+            lat, lon = gpx_latlon
+            print(f"[{label}] 開始地点をGPXの値で上書き: lat={lat} lon={lon}", file=sys.stderr)
+        else:
+            print(f"[{label}] 警告: 動画開始時刻がGPXの記録範囲外のため、動画側のGPSを使用します", file=sys.stderr)
 
-    front_heading = args.heading_deg
+    front_heading = heading_deg_arg
     if front_heading is None:
-        front_heading = estimate_front_heading(args.video)
+        front_heading = estimate_front_heading(str(video_path))
         if front_heading is None:
-            print("警告: 停泊中などでGPS進行方向が推定できないため、north(0度)を暫定的な正面方向として使用します。"
+            print(f"[{label}] 警告: 停泊中などでGPS進行方向が推定できないため、north(0度)を暫定的な正面方向として使用します。"
                   "--heading-degでの手動指定を推奨します。", file=sys.stderr)
             front_heading = 0.0
         else:
-            print(f"GPS進行方向からカメラ正面を推定: {front_heading:.1f}度"
+            print(f"[{label}] GPS進行方向からカメラ正面を推定: {front_heading:.1f}度"
                   "(カメラの取り付け角度によっては実際の正面とずれる可能性があります)", file=sys.stderr)
 
-    print(f"lat={lat} lon={lon} alt={alt}m", file=sys.stderr)
-    extract_equirect_frame(args.video, str(photo_path))
+    print(f"[{label}] lat={lat} lon={lon} alt={alt}m", file=sys.stderr)
+    extract_equirect_frame(str(video_path), str(photo_path))
 
     candidates = find_visible_landmarks(lat, lon, alt)
-    print(f"{len(candidates)}件のランドマーク候補", file=sys.stderr)
+    print(f"[{label}] {len(candidates)}件のランドマーク候補", file=sys.stderr)
 
     save_composited(str(photo_path), candidates, front_heading, EQUIRECT_W, EQUIRECT_H, str(out_path))
     save_labels_only(candidates, front_heading, EQUIRECT_W, EQUIRECT_H, str(labels_path))
-    save_landmark_map(lat, lon, candidates, str(map_path), args.user_agent)
+    save_landmark_map(lat, lon, candidates, str(map_path), user_agent)
 
     print("done:", out_path, "(合成版)")
     print("done:", photo_path, "(写真のみ)")
     print("done:", labels_path, "(ラベルのみ・透明背景)")
     print("done:", map_path, "(通常の2D地図上にプロット。カメラ方位に依存しないので正確)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Osmo 360動画の開始地点で周辺ランドマーク付きパノラマ画像を生成する(Osmo 360専用)")
+    ap.add_argument("video", nargs="?", help="Osmo 360のOSVファイル(単一ファイル処理)")
+    ap.add_argument("output", nargs="?", help="出力PNGパス(写真+ラベル合成版、単一ファイル処理)。"
+                                              "同じ場所に '_photo'(写真のみ)・'_labels'(ラベルのみ透明背景)・"
+                                              "'_map'(2D地図)も同時出力する。--input-dir使用時は省略")
+    ap.add_argument("--heading-deg", type=float, default=None,
+                     help="カメラ正面の絶対方位(度、北=0)。省略時はGPS進行方向から推定を試みる")
+    ap.add_argument("--user-agent", default="dashboard-overlay-project/0.1 (contact: yass@takibi.net)",
+                     help="2D地図生成時のタイルサーバ向けUser-Agent")
+    ap.add_argument("--gpx", help="開始地点の緯度経度をより高精度・広範囲なGPXの値で上書きする場合に指定する"
+                                   "(動画開始時刻がGPXの記録範囲外なら動画側のGPSにフォールバック。"
+                                   "標高はGPXに含まれないため引き続き動画側の値を使う)")
+    ap.add_argument("--input-dir", help="入力ディレクトリ(一括処理。中のOsmo 360動画(.osv)すべてについてパノラマを生成する)")
+    ap.add_argument("--output-dir", help="出力先ディレクトリ(一括処理。--input-dirと併用)")
+    args = ap.parse_args()
+
+    batch = bool(args.input_dir or args.output_dir)
+    single = bool(args.video or args.output)
+    if batch and single:
+        ap.error("--input-dir/--output-dirと、動画/出力PNGパスは同時に指定できません")
+    if batch and not (args.input_dir and args.output_dir):
+        ap.error("--input-dirと--output-dirは両方指定してください")
+    if not batch and not (args.video and args.output):
+        ap.error("動画ファイルと出力PNGパスの両方(単一ファイル処理)、または --input-dir/--output-dir(一括処理)を指定してください")
+
+    gpx_points = load_gpx_track(args.gpx) if args.gpx else None
+
+    if not batch:
+        video_path = Path(args.video)
+        df = extract_frames(str(video_path))
+        render_landmark_panorama(video_path, Path(args.output), df, args.heading_deg, gpx_points, args.user_agent)
+        return
+
+    input_dir = Path(args.input_dir)
+    output_dir = Path(args.output_dir)
+    videos = sorted(p for p in input_dir.iterdir() if p.suffix.lower() == OSV_EXTENSION)
+    if not videos:
+        ap.error(f"{input_dir} にOsmo 360の動画ファイル({OSV_EXTENSION})が見つかりません")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    failed = []
+    for video_path in videos:
+        try:
+            df = extract_frames(str(video_path))
+            out_path = output_dir / f"{video_path.stem}_landmarks_panorama_{start_timestamp_str(df)}.png"
+            render_landmark_panorama(video_path, out_path, df, args.heading_deg, gpx_points, args.user_agent)
+        except Exception as e:
+            print(f"[{video_path.name}] failed: {e}", file=sys.stderr)
+            failed.append(video_path.name)
+
+    print(f"done: {len(videos) - len(failed)}/{len(videos)} succeeded", file=sys.stderr)
+    if failed:
+        print("failed:", ", ".join(failed), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

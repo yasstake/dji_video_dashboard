@@ -12,12 +12,14 @@ import argparse
 import io
 import math
 import sys
+from pathlib import Path
 
 import requests
 import yaml
 from PIL import Image, ImageDraw
 
-from telemetry import extract_frames
+from render_overlay import VIDEO_EXTENSIONS, check_start_time_sanity, resolve_reliable_start_utc, start_timestamp_str
+from telemetry import extract_frames, interpolate_gpx_latlon, load_gpx_track
 
 TILE_SIZE = 256
 OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
@@ -98,24 +100,50 @@ def build_map(lat, lon, zoom, width, height, user_agent):
     return cropped
 
 
+def resolve_latlon(video_path, gpx_points, label):
+    """動画パスから開始地点の緯度経度を求める。gpx_pointsがあればその動画の開始時刻(UTC)で
+    GPXを線形補間した値を優先し、GPXの記録範囲外なら動画本体のGPSにフォールバックする"""
+    df = extract_frames(str(video_path))
+    check_start_time_sanity(video_path, df)
+    lat, lon = float(df.iloc[0]["lat"]), float(df.iloc[0]["lon"])
+    if gpx_points:
+        start_utc = resolve_reliable_start_utc(video_path, df)
+        gpx_latlon = interpolate_gpx_latlon(gpx_points, start_utc)
+        if gpx_latlon:
+            lat, lon = gpx_latlon
+            print(f"[{label}] 開始地点をGPXの値で上書き: lat={lat} lon={lon}", file=sys.stderr)
+        else:
+            print(f"[{label}] 警告: 動画開始時刻がGPXの記録範囲外のため、動画側のGPSを使用します", file=sys.stderr)
+    return lat, lon, df
+
+
 def main():
     ap = argparse.ArgumentParser(description="動画開始地点のOpenSeaMap静止画を生成する")
-    ap.add_argument("--video", help="開始地点のGPSをexiftoolで取得する元動画")
-    ap.add_argument("--lat", type=float, help="緯度を直接指定する場合(--videoの代わり)")
-    ap.add_argument("--lon", type=float, help="経度を直接指定する場合(--videoの代わり)")
+    ap.add_argument("output", nargs="?", help="出力PNGパス(単一ファイル処理。--input-dir使用時は省略)")
+    ap.add_argument("--video", help="開始地点のGPSをexiftoolで取得する元動画(単一ファイル処理)")
+    ap.add_argument("--lat", type=float, help="緯度を直接指定する場合(--videoの代わり、単一ファイル処理のみ)")
+    ap.add_argument("--lon", type=float, help="経度を直接指定する場合(--videoの代わり、単一ファイル処理のみ)")
+    ap.add_argument("--input-dir", help="入力ディレクトリ(一括処理。中の動画ファイルすべてについて開始地点マップを生成する)")
+    ap.add_argument("--output-dir", help="出力先ディレクトリ(一括処理。--input-dirと併用)")
     ap.add_argument("--config", default="config.example.yaml", help="outputs.start_position_map設定を読むYAML")
     ap.add_argument("--zoom", type=int, default=13, help="タイルズームレベル")
     ap.add_argument("--user-agent", default="dashboard-overlay-project/0.1 (contact: yass@takibi.net)")
-    ap.add_argument("output", help="出力PNGパス")
+    ap.add_argument("--gpx", help="開始地点の緯度経度をより高精度・広範囲なGPXの値で上書きする場合に指定する"
+                                   "(--videoまたは--input-dirと併用。動画開始時刻がGPXの記録範囲外なら動画側のGPSにフォールバック)")
     args = ap.parse_args()
 
-    if args.lat is not None and args.lon is not None:
-        lat, lon = args.lat, args.lon
-    elif args.video:
-        df = extract_frames(args.video)
-        lat, lon = float(df.iloc[0]["lat"]), float(df.iloc[0]["lon"])
-    else:
-        sys.exit("--video か --lat/--lon のどちらかを指定してください")
+    batch = bool(args.input_dir or args.output_dir)
+    single = bool(args.video or args.output or args.lat is not None or args.lon is not None)
+    if batch and single:
+        ap.error("--input-dir/--output-dirと、--video/--lat/--lon/出力PNGパスは同時に指定できません")
+    if batch and not (args.input_dir and args.output_dir):
+        ap.error("--input-dirと--output-dirは両方指定してください")
+    if not batch and not single:
+        ap.error("--video か --lat/--lon のどちらか(単一ファイル処理)、または --input-dir/--output-dir(一括処理)を指定してください")
+    if not batch and not args.output:
+        ap.error("出力PNGパスを指定してください")
+    if args.gpx and not batch and not args.video:
+        ap.error("--gpxは--video(または--input-dirによる一括処理)と併用してください(開始時刻の基準が必要なため)")
 
     config = yaml.safe_load(open(args.config)) or {}
     map_cfg = (config.get("outputs", {}) or {}).get("start_position_map", {})
@@ -123,10 +151,43 @@ def main():
         sys.exit(f"未対応の地図ソース: {map_cfg.get('source')}(openseamapのみ実装済み)")
     width, height = RESOLUTIONS[map_cfg.get("resolution", "hd")]
 
-    print(f"lat={lat} lon={lon} zoom={args.zoom} size={width}x{height}", file=sys.stderr)
-    img = build_map(lat, lon, args.zoom, width, height, args.user_agent)
-    img.save(args.output)
-    print("done:", args.output)
+    gpx_points = load_gpx_track(args.gpx) if args.gpx else None
+
+    if not batch:
+        if args.lat is not None and args.lon is not None:
+            lat, lon = args.lat, args.lon
+        else:
+            lat, lon, _ = resolve_latlon(args.video, gpx_points, Path(args.video).name)
+        print(f"lat={lat} lon={lon} zoom={args.zoom} size={width}x{height}", file=sys.stderr)
+        img = build_map(lat, lon, args.zoom, width, height, args.user_agent)
+        img.save(args.output)
+        print("done:", args.output)
+        return
+
+    input_dir = Path(args.input_dir)
+    output_dir = Path(args.output_dir)
+    videos = sorted(p for p in input_dir.iterdir() if p.suffix.lower() in VIDEO_EXTENSIONS)
+    if not videos:
+        ap.error(f"{input_dir} に動画ファイル({', '.join(sorted(VIDEO_EXTENSIONS))})が見つかりません")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    failed = []
+    for video_path in videos:
+        try:
+            lat, lon, df = resolve_latlon(video_path, gpx_points, video_path.name)
+            output_path = output_dir / f"{video_path.stem}_start_map_{start_timestamp_str(df)}.png"
+            print(f"[{video_path.name}] lat={lat} lon={lon} zoom={args.zoom} size={width}x{height}", file=sys.stderr)
+            img = build_map(lat, lon, args.zoom, width, height, args.user_agent)
+            img.save(output_path)
+            print("done:", output_path)
+        except Exception as e:
+            print(f"[{video_path.name}] failed: {e}", file=sys.stderr)
+            failed.append(video_path.name)
+
+    print(f"done: {len(videos) - len(failed)}/{len(videos)} succeeded", file=sys.stderr)
+    if failed:
+        print("failed:", ", ".join(failed), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

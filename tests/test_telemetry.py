@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -48,6 +49,33 @@ class ResampleToVideoSecondsTest(unittest.TestCase):
         out = MODULE.resample_to_video_seconds(df, duration_seconds=5.13)
 
         self.assertEqual(len(out), 6)
+
+
+class InterpolateGpxLatlonTest(unittest.TestCase):
+    POINTS = [
+        (datetime(2026, 6, 10, 4, 0, 0, tzinfo=timezone.utc), 43.0, 141.0),
+        (datetime(2026, 6, 10, 4, 0, 10, tzinfo=timezone.utc), 43.001, 141.002),
+    ]
+
+    def test_interpolates_between_bracketing_points(self):
+        target = datetime(2026, 6, 10, 4, 0, 5, tzinfo=timezone.utc)
+
+        lat, lon = MODULE.interpolate_gpx_latlon(self.POINTS, target)
+
+        self.assertAlmostEqual(lat, 43.0005)
+        self.assertAlmostEqual(lon, 141.001)
+
+    def test_returns_exact_point_on_match(self):
+        lat, lon = MODULE.interpolate_gpx_latlon(self.POINTS, self.POINTS[0][0])
+
+        self.assertEqual((lat, lon), (43.0, 141.0))
+
+    def test_returns_none_outside_recorded_range(self):
+        before = datetime(2026, 6, 10, 3, 59, 0, tzinfo=timezone.utc)
+        after = datetime(2026, 6, 10, 4, 1, 0, tzinfo=timezone.utc)
+
+        self.assertIsNone(MODULE.interpolate_gpx_latlon(self.POINTS, before))
+        self.assertIsNone(MODULE.interpolate_gpx_latlon(self.POINTS, after))
 
 
 if __name__ == "__main__":

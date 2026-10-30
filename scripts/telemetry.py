@@ -5,6 +5,7 @@ DJI動画(djmdトラック)からexiftool経由でフレーム毎のGPSテレメ
 方位は0-360度で循環するため、単純な移動平均ではなく単位ベクトルに変換してから
 平均する(循環平均)。単純平均だと350度と10度の平均が180度になってしまうため。
 """
+import bisect
 import json
 import math
 import re
@@ -177,6 +178,26 @@ def load_gpx_track(path):
     if not points:
         raise ValueError(f"{path} に時刻付きのtrkptが見つかりません")
     return points
+
+
+def interpolate_gpx_latlon(gpx_points, target_utc):
+    """gpx_points(時刻昇順)から、target_utc(UTC datetime)時点の緯度経度を線形補間で求める。
+
+    generate_start_map.py / generate_landmark_panorama.py が、動画開始時点1点だけの
+    位置をGPXの方が高精度・広範囲な場合に上書きする用途(render_overlay.pyの
+    apply_gpx_priority()の単一時刻版)。target_utcがGPXの記録範囲(先頭trkpt〜末尾trkptの
+    時刻)外ならNoneを返し、呼び出し側は動画本体のGPSにフォールバックする。
+    """
+    times = [t for t, _, _ in gpx_points]
+    if target_utc < times[0] or target_utc > times[-1]:
+        return None
+    idx = bisect.bisect_left(times, target_utc)
+    if times[idx] == target_utc or idx == 0:
+        _, lat, lon = gpx_points[idx]
+        return lat, lon
+    (t0, lat0, lon0), (t1, lat1, lon1) = gpx_points[idx - 1], gpx_points[idx]
+    frac = (target_utc - t0).total_seconds() / (t1 - t0).total_seconds()
+    return lat0 + (lat1 - lat0) * frac, lon0 + (lon1 - lon0) * frac
 
 
 def load_telemetry_from_gpx(gpx_points, smoothing_seconds=2.0, heading_smoothing_seconds=5.0):

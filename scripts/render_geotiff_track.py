@@ -32,9 +32,11 @@ from render_overlay import (
     HEADING_ARROW_COLOR,
     JST,
     VIDEO_EXTENSIONS,
+    check_start_time_sanity,
     gps_datetime_to_jst,
     gps_datetime_to_utc,
     probe_video,
+    resolve_reliable_start_utc,
     start_timestamp_str,
 )
 from telemetry import (
@@ -276,12 +278,17 @@ def draw_marker(surface, transform, width, height, lat, lon, heading_deg, speed_
     return True
 
 
-def render_video(geotiff_path, video_path, output_path, df, arrow_size_pct, heading_line_length_pct, gpx_points=None, timecode=None):
+def render_video(geotiff_path, video_path, output_path, df, arrow_size_pct, heading_line_length_pct, gpx_points=None, timecode=None, anchor_epoch=None):
     """df は呼び出し側で1秒刻みにリサンプル済みであること
     (resample_to_video_seconds、または--time指定時はresample_to_absolute_seconds)。
 
     timecodeを指定すると("HH:MM:SS:00")、出力動画にその時刻を起点とするQuickTimeタイムコード
     トラックを埋め込む(--time指定時、指定した実時刻から始まる動画であることを示すため)。
+
+    anchor_epochを指定すると、GPX航跡の切り出し時刻(cutoff)をrow.gps_datetime(GPSメタデータが
+    壊れていると信頼できない)ではなく、anchor_epoch + row.sample_timeから計算する。
+    --video使用時にresolve_reliable_start_utc()から求めた値を渡す想定
+    (--video省略のgpx_onlyモードではgps_datetime自体がGPX由来で正しいためNoneのままでよい)。
     """
     transform, width, height = read_geo_transform(geotiff_path)
     with Image.open(geotiff_path) as source:
@@ -311,7 +318,10 @@ def render_video(geotiff_path, video_path, output_path, df, arrow_size_pct, head
     for i, row in enumerate(df.itertuples()):
         surface = build_frame_surface(base, width, height)
         if gpx_points:
-            cutoff = gps_datetime_to_utc(row.gps_datetime)
+            if anchor_epoch is not None:
+                cutoff = datetime.fromtimestamp(anchor_epoch + float(row.sample_time), tz=timezone.utc)
+            else:
+                cutoff = gps_datetime_to_utc(row.gps_datetime)
             draw_track(surface, transform, width, height, track_up_to(gpx_points, gpx_times, cutoff))
         if not draw_marker(
             surface, transform, width, height,
@@ -339,13 +349,16 @@ def render_video(geotiff_path, video_path, output_path, df, arrow_size_pct, head
     print("done:", output_path)
 
 
-def render_jpeg(geotiff_path, video_path, output_path, df, arrow_size_pct, heading_line_length_pct, gpx_points=None):
+def render_jpeg(geotiff_path, video_path, output_path, df, arrow_size_pct, heading_line_length_pct, gpx_points=None, anchor_epoch=None):
     """動画全体でのクリップ平均位置・平均進行方向・平均速度を使い、1枚のJPEG画像だけを出力する。
 
     動画のタイムコード同期(resample_to_video_seconds)は1秒ごとの連続フレームを
     作るためのものであり、1枚だけの平均値レンダリングには不要なので使わない。
     進行方向は循環量のため、単純平均ではなく単位ベクトルに変換してから平均する
     (CLAUDE.md記載のheading_deg_smooth算出と同じ考え方)。
+
+    anchor_epochはrender_video()と同じ用途(GPSメタデータが壊れている場合の
+    航跡カットオフ時刻のフォールバック)。
     """
     transform, width, height = read_geo_transform(geotiff_path)
     with Image.open(geotiff_path) as source:
@@ -362,7 +375,10 @@ def render_jpeg(geotiff_path, video_path, output_path, df, arrow_size_pct, headi
     surface = build_frame_surface(base, width, height)
     if gpx_points:
         # JPEGはクリップ全体の1枚まとめなので、航跡はこの動画が撮影された時点(=末尾のGPS時刻)までとする
-        cutoff = gps_datetime_to_utc(df.iloc[-1]["gps_datetime"])
+        if anchor_epoch is not None:
+            cutoff = datetime.fromtimestamp(anchor_epoch + float(df.iloc[-1]["sample_time"]), tz=timezone.utc)
+        else:
+            cutoff = gps_datetime_to_utc(df.iloc[-1]["gps_datetime"])
         gpx_times = [t for t, _, _ in gpx_points]
         draw_track(surface, transform, width, height, track_up_to(gpx_points, gpx_times, cutoff))
     if not draw_marker(surface, transform, width, height, lat, lon, heading_deg, speed_kt, arrow_size, heading_line_length):
@@ -391,7 +407,7 @@ def default_time_output_path(start_jst, args):
     return out_dir / f"{stamp}.{'jpg' if args.jpeg else 'mp4'}"
 
 
-def render_one(geotiff_path, video_path, output_path, df, args, gpx_points, start_jst):
+def render_one(geotiff_path, video_path, output_path, df, args, gpx_points, start_jst, anchor_epoch=None):
     """--jpeg/--timeの組み合わせに応じて処理を振り分け、1本の動画/GeoTIFF静止画を生成する。
 
     start_jstは--time指定時の切り出し起点(呼び出し側で解決済み。--video使用時は
@@ -399,6 +415,8 @@ def render_one(geotiff_path, video_path, output_path, df, args, gpx_points, star
     Noneなら通常モード(動画本来の尺、probe_video基準)。
     video_pathはprint/エラーメッセージのラベル用(--video省略時は--gpxのパスを渡す想定で、
     実際にファイルとして開かれることはない)。
+    anchor_epochはrender_video()/render_jpeg()と同じ用途(--video使用時のみ呼び出し側で
+    resolve_reliable_start_utc()から計算して渡す。gpx_onlyモードではNoneのまま)。
     """
     timecode = f"{args.time[0:2]}:{args.time[2:4]}:{args.time[4:6]}:00" if start_jst else None
 
@@ -407,7 +425,10 @@ def render_one(geotiff_path, video_path, output_path, df, args, gpx_points, star
             filter_by_absolute_window(df, start_jst.astimezone(timezone.utc), args.duration_seconds)
             if start_jst else df
         )
-        render_jpeg(geotiff_path, video_path, output_path, clip_df, args.arrow_size_pct, args.heading_line_length_pct, gpx_points)
+        render_jpeg(
+            geotiff_path, video_path, output_path, clip_df,
+            args.arrow_size_pct, args.heading_line_length_pct, gpx_points, anchor_epoch,
+        )
         return
 
     if start_jst:
@@ -417,7 +438,7 @@ def render_one(geotiff_path, video_path, output_path, df, args, gpx_points, star
         frames_df = resample_to_video_seconds(df, duration)
     render_video(
         geotiff_path, video_path, output_path, frames_df,
-        args.arrow_size_pct, args.heading_line_length_pct, gpx_points, timecode,
+        args.arrow_size_pct, args.heading_line_length_pct, gpx_points, timecode, anchor_epoch,
     )
 
 
@@ -493,9 +514,11 @@ def main():
             smoothing_seconds=args.smoothing_seconds,
             heading_smoothing_seconds=args.heading_smoothing_seconds,
         )
+        check_start_time_sanity(video_path, df)
         start_jst = resolve_absolute_start_jst(df, args.time) if args.time else None
         output_path = Path(args.output) if args.output else default_time_output_path(start_jst, args)
-        render_one(geotiff_path, video_path, output_path, df, args, gpx_points, start_jst)
+        anchor_epoch = resolve_reliable_start_utc(video_path, df).timestamp() - float(df.iloc[0]["sample_time"]) if gpx_points else None
+        render_one(geotiff_path, video_path, output_path, df, args, gpx_points, start_jst, anchor_epoch)
         return
 
     input_dir = Path(args.input_dir)
@@ -512,6 +535,7 @@ def main():
                 smoothing_seconds=args.smoothing_seconds,
                 heading_smoothing_seconds=args.heading_smoothing_seconds,
             )
+            check_start_time_sanity(video_path, df)
             start_jst = resolve_absolute_start_jst(df, args.time) if args.time else None
             if start_jst:
                 stamp = f"{start_jst:%y%m%d}_{args.time}"
@@ -520,7 +544,8 @@ def main():
                 output_path = output_dir / f"{start_timestamp_str(df)}.jpg"
             else:
                 output_path = output_dir / f"{video_path.stem}_geotiff_track_{start_timestamp_str(df)}.mp4"
-            render_one(geotiff_path, video_path, output_path, df, args, gpx_points, start_jst)
+            anchor_epoch = resolve_reliable_start_utc(video_path, df).timestamp() - float(df.iloc[0]["sample_time"]) if gpx_points else None
+            render_one(geotiff_path, video_path, output_path, df, args, gpx_points, start_jst, anchor_epoch)
         except Exception as e:
             print(f"[{video_path.name}] failed: {e}", file=sys.stderr)
             failed.append(video_path.name)
