@@ -54,6 +54,14 @@ STOPPED_SPEED_THRESHOLD_KT = 0.1
 # GPX由来の航跡線の色(黄色)
 GPX_TRACK_COLOR = (1.0, 0.85, 0.0)
 
+# 出力動画のフレームレート。描画自体は1秒に1枚(GPS更新頻度に合わせる)だが、
+# 1fpsのままだとPremiere Proが途中(60フレーム付近)以降を読み込めないため、
+# ffmpegで同じ絵を複製して標準的なフレームレートにする。
+OUTPUT_FPS = 10
+# キーフレーム間隔(フレーム数)。絵は1秒ごとにしか変わらないため、キーフレームを
+# 疎にしてもシーク性能はほぼ変わらず、ファイルサイズを大きく減らせる(10秒ごと)
+OUTPUT_GOP = OUTPUT_FPS * 10
+
 
 def read_geo_transform(path):
     """GeoTIFFタグから pixel->geo のアフィン変換 (a,b,c,d,e,f) を読む。
@@ -295,7 +303,7 @@ def render_video(geotiff_path, video_path, output_path, df, arrow_size_pct, head
     heading_line_length = min(width, height) * heading_line_length_pct / 100.0
     gpx_times = [t for t, _, _ in gpx_points] if gpx_points else None
 
-    print(f"[{video_path.name}] geotiff={width}x{height} fps=1 frames={len(df)}", file=sys.stderr)
+    print(f"[{video_path.name}] geotiff={width}x{height} fps={OUTPUT_FPS} frames={len(df)}", file=sys.stderr)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -307,7 +315,10 @@ def render_video(geotiff_path, video_path, output_path, df, arrow_size_pct, head
     if timecode:
         cmd += ["-timecode", timecode]
     cmd += [
+        "-vf", f"fps={OUTPUT_FPS}",
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-g", str(OUTPUT_GOP),
+        "-movflags", "+faststart",
         str(output_path),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)

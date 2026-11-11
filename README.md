@@ -174,7 +174,7 @@ python3 scripts/render_geotiff_track.py \
 * `--smoothing-seconds`/`--heading-smoothing-seconds`: ダッシュボードオーバレイと同じ移動平均の窓幅指定(デフォルトも同じ)
 * `--arrow-size-pct`(デフォルト4): 矢印の大きさ。GeoTIFFの短辺に対する%で指定
 * GPS軌跡がGeoTIFFの範囲外に出るフレームは矢印を描画せず警告のみ出す(全フレームが範囲外ならエラー終了)
-* 出力は1fps固定(GPSの更新頻度に合わせているのはダッシュボードオーバレイと同じ理由)
+* 描画は1秒に1枚(GPSの更新頻度に合わせているのはダッシュボードオーバレイと同じ理由)。ただし1fpsの動画はPremiere Proで途中以降が読み込めないため、出力は同じ絵を複製した10fps(キーフレームは10秒ごと)
 
 `--video`/`--output`の代わりに`--input-dir`/`--output-dir`を指定すると、ディレクトリ内の動画ファイル
 (`.mp4`/`.mov`/`.osv`)をすべて**同じGeoTIFF**を背景として一括処理します(ダッシュボードオーバレイの
