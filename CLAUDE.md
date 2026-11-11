@@ -55,6 +55,7 @@ Adobe After Effectsは使わず、Pythonコードでオーバレイを生成す�
   * GPXの記録範囲(先頭trkpt〜末尾trkptの時刻)に収まるフレームのみ「マッピングできた」とみなしGPX側の値(`lat`/`lon`/`gps_datetime`/`speed_kt_smooth`/`heading_deg_smooth`)を採用する。範囲外のフレームは従来通り動画本体のテレメトリにフォールバックする(何秒がGPX/動画どちらから来たかを標準エラー出力にログする)
   * GPX側のテレメトリは`telemetry.load_telemetry_from_gpx()`(GPXの連続点から`compute_speed_heading()`で速度/進行方向を算出)を再利用。この関数と`load_gpx_track()`は元々`render_geotiff_track.py`にあったが、`render_overlay.py`との相互import(循環import)を避けるため`scripts/telemetry.py`に移動した(両スクリプトが依存関係のないtelemetry.pyから読み込む形に統一)
   * テスト: `tests/test_render_overlay.py`(`apply_gpx_priority()`の優先/フォールバック境界を検証)
+  * **動画本体にGPSが無い場合のGPXのみモード**（決定・実装済み）: GPSリモコン未接続のOsmo Action等、djmdトラックにGPS行が1つも無い動画は、従来`extract_frames()`が空のDataFrameで落ちていた。`--gpx`指定時は`render_overlay.py`の`telemetry_from_gpx_only()`で、撮影開始時刻をファイル名(無ければファイル生成時刻)から推定し、動画の各秒に対応する実時刻のGPX値を割り当てる。GPXの記録範囲と全く重ならない動画はスキップ(失敗扱い)、一部だけ重なる場合は範囲外の秒をGPXの端の値で埋める。`--gpx`無しでGPSも無い動画は明示的なエラーにする(`load_video_telemetry()`)
 
 ## オーバレイ設定（決定）
 
@@ -130,6 +131,7 @@ GeoTIFF（地図・空撮画像）を背景に、GPSテレメトリから求め�
   * 出力動画には、指定した実時刻を起点とするQuickTime/MP4タイムコードトラックをffmpegの`-timecode`オプションで埋め込む(1fps固定のためフレーム部分は常に`:00`)。動画編集ソフトで読み込んだ際のタイムコード表示が指定した実時刻から始まるようにするため
   * 出力ファイル名は`<動画/GPXの日付のJST日付>_<指定した--time>.mp4`(`YYMMDD_hhmmss.mp4`、例: `260610_130034.mp4`。`--jpeg`併用時は`.jpg`)。一括処理時は自動でこの名前になる。単一ファイル処理(`--output`)では、`--output`を明示指定すればそのファイル名を使うが、`--time`指定時は`--output`自体を省略でき、その場合はコマンドを実行したディレクトリにこの規則で自動生成する(`default_time_output_path()`)
     * `make install`で導入されるラッパー(`util/bin_wrapper.sh.tmpl`)は、repoのvenvを使うために実行前にリポジトリのディレクトリへ`cd`する。そのため単純に`Path.cwd()`を使うと出力先がリポジトリのディレクトリになってしまう(既知の不具合として発覚・修正済み)。ラッパー側で元のディレクトリを環境変数`DASHBOARD_INVOKED_FROM`に退避するようにし、`default_time_output_path()`はそれを優先して使う(スクリプトを直接実行した場合は未設定なので`Path.cwd()`にフォールバックする)
+  * `resample_to_absolute_seconds()`は、位置(`lat`/`lon`)を実測点間で**時刻による線形補間**する(速度・進行方向はその区間の値＝次の点の値でbfill。共通関数`telemetry.fill_at_seconds()`。`render_overlay.py`の`apply_gpx_priority()`/`telemetry_from_gpx_only()`も同じ関数でGPXを各秒に割り当てている)。GPXは記録間隔が10秒程度と疎なことがあり、単純なffillだとマーカーが記録間隔の間止まって次の点で飛ぶ(フレームが抜けたように見える)不具合があったため。同じ理由で`render_video()`の黄色の航跡も、最後のGPX点で止めず現在時刻の補間位置(`interpolate_gpx_latlon()`)まで伸ばしている
   * `resample_to_absolute_seconds()`は、GPXのサンプル間隔が動画のGPS(概ね毎秒更新)より疎で、切り出しウィンドウ内に実測値が1つも無いケースにも対応している(実測値のインデックスとウィンドウのインデックスを合流させてffill/bfillしてから、最後にウィンドウ分だけ取り出す)
   * `--time`指定時は`--video`を省略できる(決定・実装済み)。その場合`--gpx`が必須になり、位置・進行方向・速度・日時のすべてを`--video`のDJIテレメトリの代わりにGPXから推定する(`load_telemetry_from_gpx()`。GPXの連続する点同士の距離・方位から`telemetry.compute_speed_heading()`を再利用して算出)。長時間の航海記録(GPX)の中から、対応するDJI動画クリップを用意していない任意の1分間だけを単体で切り出したい用途を想定
     * 日付推定: `--video`使用時はテレメトリ先頭行の日付をそのまま使えばよいが(動画は数十分程度で日付をまたぐことが実質無いため)、GPXは複数日にまたがりうるため、GPXに含まれるJST日付それぞれについて指定時刻を試し、GPXの実測範囲(先頭〜末尾の時刻)に収まる日付を採用する(`resolve_absolute_start_jst_from_gpx()`)。該当日付が0件/複数件(同じ時刻が複数日にヒットする疎なGPX)の場合はエラー終了する

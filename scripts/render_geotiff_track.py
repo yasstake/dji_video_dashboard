@@ -40,6 +40,8 @@ from render_overlay import (
     start_timestamp_str,
 )
 from telemetry import (
+    fill_at_seconds,
+    interpolate_gpx_latlon,
     load_gpx_track,
     load_telemetry,
     load_telemetry_from_gpx,
@@ -170,12 +172,8 @@ def resample_to_absolute_seconds(df, start_utc, duration_seconds):
     # 「1秒単位で完全一致するサンプルがあるか」ではなく「範囲として重なっているか」で判定する
     if per_sec.index.max() < full_index.min() or per_sec.index.min() > full_index.max():
         raise ValueError("指定した--timeの範囲が動画のテレメトリと重なっていません")
-    # full_indexだけにreindexすると、ウィンドウ内に実測値が1つも無い場合(サンプル間隔が
-    # ウィンドウ幅より広い)、ffill/bfillの参照先となる実測値ごと切り捨てられて全欠測に
-    # なってしまう。そのため一旦実測値のインデックスと合流させてffill/bfillしてから、
-    # 最後にfull_indexだけを取り出す。
-    combined = per_sec.index.union(full_index)
-    resampled = per_sec.reindex(combined).sort_index().ffill().bfill().loc[full_index]
+    # 疎なGPXでもマーカーが止まらないよう、位置は補間・速度/進行方向は区間の値で埋める
+    resampled = fill_at_seconds(per_sec, full_index)
     resampled.index.name = "_utc_sec"
     return resampled.reset_index()
 
@@ -322,7 +320,12 @@ def render_video(geotiff_path, video_path, output_path, df, arrow_size_pct, head
                 cutoff = datetime.fromtimestamp(anchor_epoch + float(row.sample_time), tz=timezone.utc)
             else:
                 cutoff = gps_datetime_to_utc(row.gps_datetime)
-            draw_track(surface, transform, width, height, track_up_to(gpx_points, gpx_times, cutoff))
+            track = track_up_to(gpx_points, gpx_times, cutoff)
+            # GPXの記録間隔が疎だと航跡の先端が最後の記録点で止まるため、現在時刻の補間位置まで伸ばす
+            current = interpolate_gpx_latlon(gpx_points, cutoff)
+            if current is not None:
+                track.append(current)
+            draw_track(surface, transform, width, height, track)
         if not draw_marker(
             surface, transform, width, height,
             row.lat, row.lon, row.heading_deg_smooth, row.speed_kt_smooth,

@@ -21,9 +21,10 @@ from pathlib import Path
 
 import cairo
 import numpy as np
+import pandas as pd
 import yaml
 
-from telemetry import load_gpx_track, load_telemetry, load_telemetry_from_gpx, resample_to_video_seconds
+from telemetry import fill_at_seconds, load_gpx_track, load_telemetry, load_telemetry_from_gpx, resample_to_video_seconds
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".osv"}
 
@@ -399,9 +400,10 @@ def apply_gpx_priority(video_path, df, duration_seconds, gpx_points, smoothing_s
     gpx_lo, gpx_hi = gpx_per_sec.index.min(), gpx_per_sec.index.max()
 
     mapped_cols = ["lat", "lon", "speed_kt_smooth", "heading_deg_smooth"]
-    combined = gpx_per_sec.index.union(video_frames["_utc_sec"])
-    gpx_filled = gpx_per_sec.reindex(combined).sort_index().ffill().bfill()
-    gpx_at_frames = gpx_filled.loc[video_frames["_utc_sec"].to_numpy(), mapped_cols].reset_index(drop=True)
+    # 疎なGPXでも位置が記録間隔ごとに止まらないよう、位置は補間・速度/進行方向は区間の値で埋める
+    gpx_at_frames = fill_at_seconds(
+        gpx_per_sec[mapped_cols], pd.Index(video_frames["_utc_sec"].to_numpy()),
+    ).reset_index(drop=True)
 
     mappable = video_frames["_utc_sec"].between(gpx_lo, gpx_hi).to_numpy()
     merged = video_frames.drop(columns="_utc_sec")
@@ -414,6 +416,73 @@ def apply_gpx_priority(video_path, df, duration_seconds, gpx_points, smoothing_s
         file=sys.stderr,
     )
     return assign_frame_datetimes(merged, anchor_epoch)
+
+
+def estimate_start_utc_without_gps(video_path, duration_seconds):
+    """動画本体にGPSが無い場合の撮影開始時刻(UTC)を、ファイル名(DJI/Osmoの命名規則、JST)、
+    それも無理ならファイルの生成時刻から推定する(resolve_reliable_start_utc()のフォールバックと同じ優先順)。
+    """
+    start_jst = infer_start_time_from_filename(video_path)
+    if start_jst is None:
+        file_dt_jst, is_start_time = _file_generation_time_jst(video_path)
+        if file_dt_jst is None:
+            raise ValueError("動画にGPSが無く、ファイル名/生成時刻からも開始時刻を推定できません")
+        start_jst = file_dt_jst if is_start_time else file_dt_jst - timedelta(seconds=duration_seconds)
+    return start_jst.astimezone(timezone.utc)
+
+
+def telemetry_from_gpx_only(video_path, gpx_points, smoothing_seconds=2.0, heading_smoothing_seconds=5.0):
+    """動画本体にGPSが無い(GPSリモコン未接続のOsmo Action等)場合に、GPXだけからテレメトリを作る。
+
+    撮影開始時刻はestimate_start_utc_without_gps()で推定し、動画の0秒〜尺の各秒に対応する
+    実時刻のGPX値を割り当てる。GPXの記録範囲と動画が全く重ならない場合は描画できないため例外を投げる。
+    一部だけ重なる場合、範囲外の秒はGPXの端の値で埋める(動画側に代替のGPSが無いため)。
+    """
+    _, _, _, _, duration = probe_video(str(video_path))
+    start_utc = estimate_start_utc_without_gps(video_path, duration)
+    start_epoch = int(start_utc.timestamp())
+    video_utc_secs = pd.Index([start_epoch + s for s in range(math.ceil(duration))])
+
+    gpx_df = load_telemetry_from_gpx(
+        gpx_points, smoothing_seconds=smoothing_seconds, heading_smoothing_seconds=heading_smoothing_seconds,
+    )
+    gpx_df["_utc_sec"] = gpx_df["gps_datetime"].apply(lambda s: int(gps_datetime_to_utc(s).timestamp()))
+    gpx_per_sec = gpx_df.drop_duplicates("_utc_sec", keep="first").set_index("_utc_sec")
+    gpx_lo, gpx_hi = gpx_per_sec.index.min(), gpx_per_sec.index.max()
+
+    in_range = ((video_utc_secs >= gpx_lo) & (video_utc_secs <= gpx_hi))
+    if not in_range.any():
+        raise ValueError(
+            f"動画にGPSが無く、撮影時刻({start_utc.astimezone(JST):%Y-%m-%d %H:%M:%S} JST〜{duration:.0f}秒)が"
+            f"GPXの記録範囲({datetime.fromtimestamp(gpx_lo, tz=JST):%H:%M:%S}〜"
+            f"{datetime.fromtimestamp(gpx_hi, tz=JST):%H:%M:%S} JST)外のためスキップします"
+        )
+
+    cols = ["lat", "lon", "speed_kt_smooth", "heading_deg_smooth"]
+    df = fill_at_seconds(gpx_per_sec[cols], video_utc_secs).reset_index(drop=True)
+    df.insert(0, "sample_time", [float(s) for s in range(len(df))])
+    df["gps_datetime"] = [
+        utc_to_gps_datetime(datetime.fromtimestamp(t, tz=timezone.utc)) for t in video_utc_secs
+    ]
+    print(
+        f"[{Path(video_path).name}] 動画にGPSが無いため、GPXのみでテレメトリを作成"
+        f"(開始時刻 {start_utc.astimezone(JST):%Y-%m-%d %H:%M:%S} JST、"
+        f"GPX範囲内 {int(in_range.sum())}/{len(df)}秒、範囲外の秒はGPXの端の値で埋めます)",
+        file=sys.stderr,
+    )
+    return df
+
+
+def load_video_telemetry(video_path, gpx_points, smoothing_seconds, heading_smoothing_seconds):
+    """動画本体のテレメトリを読み、GPSが無ければ--gpxから作る。どちらも無ければ例外を投げる。"""
+    df = load_telemetry(
+        str(video_path), smoothing_seconds=smoothing_seconds, heading_smoothing_seconds=heading_smoothing_seconds,
+    )
+    if not df.empty:
+        return df
+    if not gpx_points:
+        raise ValueError("動画にGPSデータがありません(--gpxを指定すればGPXから作成できます)")
+    return telemetry_from_gpx_only(video_path, gpx_points, smoothing_seconds, heading_smoothing_seconds)
 
 
 def render_video(video_path, config, output_path, df, gpx_points=None, smoothing_seconds=2.0, heading_smoothing_seconds=5.0):
@@ -497,11 +566,7 @@ def main():
 
     if single:
         video_path = Path(args.video)
-        df = load_telemetry(
-            str(video_path),
-            smoothing_seconds=args.smoothing_seconds,
-            heading_smoothing_seconds=args.heading_smoothing_seconds,
-        )
+        df = load_video_telemetry(video_path, gpx_points, args.smoothing_seconds, args.heading_smoothing_seconds)
         check_start_time_sanity(video_path, df)
         render_video(
             video_path, config, Path(args.output), df,
@@ -518,11 +583,7 @@ def main():
     failed = []
     for video_path in videos:
         try:
-            df = load_telemetry(
-                str(video_path),
-                smoothing_seconds=args.smoothing_seconds,
-                heading_smoothing_seconds=args.heading_smoothing_seconds,
-            )
+            df = load_video_telemetry(video_path, gpx_points, args.smoothing_seconds, args.heading_smoothing_seconds)
             check_start_time_sanity(video_path, df)
             output_path = output_dir / f"{video_path.stem}_overlay_{start_timestamp_str(df)}.mov"
             render_video(

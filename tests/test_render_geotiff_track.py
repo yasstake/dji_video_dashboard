@@ -236,6 +236,26 @@ class ResampleToAbsoluteSecondsTest(unittest.TestCase):
 
         self.assertEqual(list(out["value"]), ["a", "a", "a"])
 
+    def test_interpolates_position_between_sparse_points(self):
+        # GPXが10秒おきの記録でも、間の各秒で位置が止まらず(ffillで同じ値が続かず)動くこと。
+        # 速度・進行方向は「その区間(次の点)」の値を使う。
+        start_utc = datetime(2026, 8, 19, 4, 0, 0, tzinfo=timezone.utc)
+        df = pd.DataFrame({
+            "gps_datetime": ["2026:08:18 19:00:00", "2026:08:18 19:00:10"],
+            "lat": [35.0, 35.1],
+            "lon": [139.0, 139.2],
+            "speed_kt_smooth": [1.0, 5.0],
+            "heading_deg_smooth": [10.0, 50.0],
+        })
+
+        out = MODULE.resample_to_absolute_seconds(df, start_utc, duration_seconds=11)
+
+        self.assertAlmostEqual(out["lat"].iloc[5], 35.05)
+        self.assertAlmostEqual(out["lon"].iloc[3], 139.06)
+        self.assertEqual(out["lat"].nunique(), 11)
+        self.assertEqual(list(out["speed_kt_smooth"].iloc[1:10]), [5.0] * 9)
+        self.assertEqual(list(out["heading_deg_smooth"].iloc[1:10]), [50.0] * 9)
+
     def test_raises_when_window_does_not_overlap_telemetry(self):
         df = pd.DataFrame({"gps_datetime": ["2026:08:19 13:05:00"]})
         far_off = datetime(2026, 8, 19, 10, 0, 0, tzinfo=timezone.utc)

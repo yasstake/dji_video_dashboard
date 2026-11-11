@@ -49,6 +49,10 @@ def extract_frames(video_path):
             "alt": d.get("GPSAltitude") or d.get("AbsoluteAltitude"),
             "gps_datetime": d.get("GPSDateTime"),
         })
+    if not rows:
+        # GPS未接続で撮影した動画(Osmo ActionをGPSリモコン無しで使った場合など)は
+        # GPS行が1つも無い。呼び出し側がGPXで代替できるよう空のDataFrameを返す
+        return pd.DataFrame(columns=["frame", "sample_time", "lat", "lon", "alt", "gps_datetime"])
     df = pd.DataFrame(rows).sort_values("sample_time").reset_index(drop=True)
     # Osmo 360は前後レンズ分のdjmdストリームが2本あり、同一sample_timeのフレームが
     # 重複して入ってくるため、片方のみ残す(CLAUDE.md記載の既知の仕様)
@@ -131,6 +135,29 @@ def compute_speed_heading(df, smoothing_seconds=2.0, heading_smoothing_seconds=5
     df["speed_kt_smooth"] = df["speed_kt_raw"].rolling(speed_window, center=True, min_periods=1).mean()
     df["heading_deg_smooth"] = _circular_rolling_mean(df["heading_deg_raw"], heading_window)
     return df
+
+
+def fill_at_seconds(per_sec, target_index):
+    """実測点(per_sec、整数秒インデックス)から、target_indexの各秒の値を求める。
+
+    GPXのように記録間隔が数秒〜十数秒と疎なデータを直近値の繰り返し(ffill)で埋めると、
+    マーカーが記録間隔の間止まり、次の点で飛ぶ(=フレームが抜けたように見える)。そのため:
+    * 位置(lat/lon)は実測点の間を時刻で線形補間する
+    * 速度・進行方向は、compute_speed_heading()が点iに「点i-1→iの区間」の値を持たせているので、
+      区間の途中の秒には次の点の値(bfill)を使う(その区間の実際の動きと一致する)
+    * それ以外の列や、記録範囲の外側はffill/bfill(端の値)で埋める
+
+    target_indexだけにreindexすると、target内に実測値が1つも無い場合(サンプル間隔がtarget幅より
+    広い)に補間の参照先ごと切り捨てられるため、一旦実測値のインデックスと合流させてから取り出す。
+    """
+    merged = per_sec.reindex(per_sec.index.union(target_index)).sort_index()
+    interp_cols = [c for c in ("lat", "lon") if c in merged.columns]
+    segment_cols = [c for c in merged.columns if c.startswith(("speed_kt", "heading_deg"))]
+    if interp_cols:
+        merged[interp_cols] = merged[interp_cols].astype(float).interpolate(method="index", limit_area="inside")
+    if segment_cols:
+        merged[segment_cols] = merged[segment_cols].bfill()
+    return merged.ffill().bfill().loc[target_index]
 
 
 def resample_to_video_seconds(df, duration_seconds):
@@ -222,6 +249,8 @@ def load_telemetry_from_gpx(gpx_points, smoothing_seconds=2.0, heading_smoothing
 def load_telemetry(video_path, smoothing_seconds=2.0, heading_smoothing_seconds=5.0):
     """動画パスから平滑化済みテレメトリDataFrameを直接得るショートカット"""
     df = extract_frames(video_path)
+    if df.empty:
+        return df
     return compute_speed_heading(
         df, smoothing_seconds=smoothing_seconds, heading_smoothing_seconds=heading_smoothing_seconds
     )

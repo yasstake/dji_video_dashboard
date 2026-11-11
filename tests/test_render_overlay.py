@@ -85,6 +85,19 @@ class ApplyGpxPriorityTest(unittest.TestCase):
         expected = [_raw_gps_datetime(self.start_utc + timedelta(seconds=s)) for s in range(7)]
         self.assertEqual(list(merged["gps_datetime"]), expected)
 
+    def test_position_is_interpolated_between_sparse_gpx_points(self):
+        # GPXが5秒おきの記録でも、位置が記録間隔の間止まらず毎秒動くこと(直近値の繰り返しにしない)
+        video_df = self._video_df([0, 1, 2, 3, 4, 5, 6])
+        gpx_points = self._gpx_points([0, 5, 10])
+
+        merged = MODULE.apply_gpx_priority(
+            Path("dummy.mp4"), video_df, duration_seconds=7.0, gpx_points=gpx_points,
+            smoothing_seconds=2.0, heading_smoothing_seconds=5.0,
+        )
+
+        for i in range(7):
+            self.assertAlmostEqual(merged.loc[i, "lat"], 40.0 + i * 0.0001)
+
 
 class AssignFrameDatetimesTest(unittest.TestCase):
     def test_datetime_advances_every_second_across_telemetry_gap(self):
@@ -219,3 +232,44 @@ class ResolveReliableStartUtcTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TelemetryFromGpxOnlyTest(unittest.TestCase):
+    """動画本体にGPSが無い場合に、ファイル名の撮影時刻とGPXからテレメトリを作れること"""
+
+    def setUp(self):
+        # GPX: 2026-06-24 00:00:00〜00:01:00 UTC (= 09:00〜09:01 JST)、北へ10秒ごとに移動
+        t0 = datetime(2026, 6, 24, 0, 0, 0, tzinfo=timezone.utc)
+        self.gpx = [(t0 + timedelta(seconds=10 * i), 35.0 + 0.0001 * i, 135.0) for i in range(7)]
+
+    def _run(self, filename, duration):
+        with mock.patch.object(MODULE, "probe_video", return_value=(1920, 1080, 30, 1, duration)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return MODULE.telemetry_from_gpx_only(Path(filename), self.gpx)
+
+    def test_maps_video_seconds_to_gpx_by_filename_time(self):
+        # ファイル名 09:00:20 JST = GPXの3点目(00:00:20 UTC)
+        df = self._run("DJI_20260624090020_0001_D.MP4", 5.0)
+        self.assertEqual(len(df), 5)
+        self.assertEqual(list(df["sample_time"]), [0.0, 1.0, 2.0, 3.0, 4.0])
+        self.assertAlmostEqual(df.iloc[0]["lat"], 35.0002)
+        self.assertEqual(
+            MODULE.gps_datetime_to_utc(df.iloc[0]["gps_datetime"]),
+            datetime(2026, 6, 24, 0, 0, 20, tzinfo=timezone.utc),
+        )
+
+    def test_position_is_interpolated_between_sparse_gpx_points(self):
+        # GPXは10秒おきの記録だが、間の各秒も位置が補間されて毎秒動くこと
+        df = self._run("DJI_20260624090020_0001_D.MP4", 5.0)
+        for i in range(5):
+            self.assertAlmostEqual(df.iloc[i]["lat"], 35.0002 + 0.00001 * i)
+
+    def test_raises_when_video_outside_gpx_range(self):
+        with self.assertRaises(ValueError):
+            self._run("DJI_20260624080000_0001_D.MP4", 30.0)
+
+    def test_load_video_telemetry_requires_gpx_when_video_has_no_gps(self):
+        empty = pd.DataFrame(columns=["sample_time", "lat", "lon", "gps_datetime"])
+        with mock.patch.object(MODULE, "load_telemetry", return_value=empty):
+            with self.assertRaises(ValueError):
+                MODULE.load_video_telemetry(Path("DJI_20260624090020_0001_D.MP4"), None, 2.0, 5.0)
