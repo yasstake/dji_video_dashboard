@@ -1,0 +1,45 @@
+# オーバレイ設定ファイルのサンプル
+# 位置(position)・サイズ(size)は出力動画の幅/高さに対する相対%で指定する
+# （左上原点、xは右方向、yは下方向がプラス）
+
+video:
+  output:
+    resolution: null   # null なら入力動画と同じ解像度を使う
+    fps: 1           # null なら入力動画と同じfpsを使う
+
+# 動画へのオーバレイとは別に生成するファイル
+outputs:
+  start_position_map:
+    enabled: true
+    source: openseamap   # openseamap | openstreetmap | gsi
+    resolution: hd        # hd (1280x720) | full_hd (1920x1080)
+
+widgets:
+  - type: speed             # 進行方向パネル(右上)のすぐ下に配置し、左端を揃える
+    enabled: true
+    position: { x: 92%, y: 19% }
+    size: { width: 15%, height: 5% }
+    unit: kt              # kt(ノット) | kmh | mph | ms
+
+  - type: heading         # 進行方向。連続するGPS点から計算した方位角
+    enabled: true
+    position: { x: 90%, y: 5% }
+    size: { width: 10%, height: 10% }
+    style: compass_dial   # compass_dial | text
+
+  - type: position         # 緯度経度のテキスト表示。左上に配置
+    enabled: false
+    position: { x: 5%, y: 14% }
+    size: { width: 30%, height: 7% }
+    format: dms             # dms(度分秒) | decimal(10進)
+
+  - type: datetime
+    enabled: true
+    position: { x: 85%, y: 0% }
+    size: { width: 20%, height: 5% }
+    format: "%m/%d %H:%M:%S"
+
+  - type: camera_info    # ISO / シャッタースピード
+    enabled: false
+    position: { x: 5%, y: 95% }
+    size: { width: 20%, height: 4% }

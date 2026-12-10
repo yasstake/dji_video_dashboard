@@ -24,10 +24,11 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## 2. できること（4つのスクリプト）
+## 2. できること
 
 | スクリプト | 何を作るか | 対応機種 |
 |---|---|---|
+| `scripts/dji-overlay-track` | DJI Studioの編集済みプロジェクトを複製し、カットに同期した計器トラックを挿入 | macOS・Action / Osmo 360 |
 | `scripts/render_overlay.py` | 速度/進行方向/位置/時刻を表示する、背景透明のダッシュボードオーバレイ動画 | Action / Osmo 360 共通 |
 | `scripts/generate_start_map.py` | 動画開始地点をOpenSeaMap上にマーカー表示したHD静止画 | Action / Osmo 360 共通 |
 | `scripts/generate_landmark_panorama.py` | 開始地点から見える山・観光地にラベルを付けた360度パノラマ静止画 | **Osmo 360のみ** |
@@ -62,6 +63,56 @@ python3 scripts/render_overlay.py <設定ファイル> --input-dir <入力ディ
 * `--heading-smoothing-seconds`（デフォルト5.0秒）: 進行方向の移動平均の窓幅。進行方向は急に変わるものではないため速度より長め
 * `--gpx <GPXファイル>`: 位置・進行方向・速度・日時のウィジェット表示を、動画本体のGPSより優先度1でこのGPXの値に差し替える。より高精度・広範囲(動画の前後を含む)な航海記録(例: 別デバイスでロギングした1日分のGPX)がある場合に指定する。GPXの記録範囲外(時刻がGPXの先頭trkptより前 or 末尾trkptより後)でマッピングできないフレームは、従来通り動画本体のテレメトリにフォールバックする
 * 表示するウィジェットや位置・サイズは設定ファイル（後述）で変更できる
+
+### DJI Studioのタイムラインに計器トラックを追加する（macOS）
+
+コマンド `scripts/dji-overlay-track` は、主映像トラックが使っている素材を抽出し、
+上記の `render_overlay.py` で透過MOVを生成します。複製側の上段トラックに、
+各カットの開始・終了位置と元素材のトリミングを反映します。元プロジェクトは引き続き編集できます。
+
+#### 準備
+
+1. セクション1の手順で仮想環境を有効にし、リポジトリのルートで作業します。
+2. 元動画のドライブを接続します。macOSのブックマーク作成に使うSwiftは `swift --version` で確認できます。
+3. DJI Studioで編集を保存します。`--register` を使うときは、アプリを⌘Qで終了します。
+
+#### DAY17の例（航海GPXあり）
+
+以下の `13` はこの例のプロジェクト番号です。手元の番号とGPXのパスに置き換えてください。
+入力にはプロジェクトフォルダ、その直下の `proj.db`、現行世代の `draft.json` のいずれかを指定できます。
+
+```bash
+project="$HOME/Library/Application Support/DJI Studio/project/13/proj.db"
+scripts/dji-overlay-track "$project" \
+  --gpx "/Volumes/Video/DAY17_niigata to kashiwazaki.gpx" \
+  --config overlay_config.yaml \
+  --out "$HOME/Movies/DAY17-telemetry" \
+  --register --name "DAY17 航海計器" && open -a "DJI Studio"
+```
+
+終了後、ホームの「DAY17 航海計器」を開きます。`--out` に作られる `project/` が編集用コピー、
+`media/` がタイムラインから参照される透過MOVです。編集中はMOVを同じ場所に保管してください。
+
+#### 動画内GPSだけを使う例
+
+```bash
+scripts/dji-overlay-track "$project" --out "$HOME/Movies/DAY17-camera-gps"
+```
+
+`--gpx` を省くと動画内のGPSを使います。使えるGPSがないカットは計器が空き、処理を続けます。
+`--config` の既定は同梱の `overlay_config.yaml`（船速kt、進行方向、JST日時）です。
+別の設定は `--config ../overlay_config.yaml` のように指定します。
+`--out` は新規フォルダを指定してください。省略時は作業ディレクトリの `DJI-<プロジェクト番号>-telemetry` です。
+
+`--register` を省いた場合や、描画後の登録だけを再実行する場合は、DJI Studioを終了し、次を実行します。
+
+```bash
+python3 scripts/register_dji_copy.py "$HOME/Movies/DAY17-camera-gps/project" --name "DAY17 カメラGPS" && open -a "DJI Studio"
+```
+
+**対応範囲**　Mac版DJI Studio 1.2.41の現行プロジェクト形式・等速クリップで確認しています。
+旧形式はDJI Studioで開き、現行形式で保存してから指定してください。既存の計器トラックを検出した場合は、
+計器を追加する前のプロジェクトを入力にします。全オプションは `scripts/dji-overlay-track --help` で確認できます。
 
 ## 4. 開始地点マップ画像
 
