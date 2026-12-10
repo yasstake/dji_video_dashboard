@@ -319,7 +319,7 @@ def render_frame(ctx, widgets, row, W, H):
             label_value(ctx, x, y, w, h, None, f"{row.speed_kt_smooth:4.1f} kt", value_size=h * 0.55, show_label=False)
         elif t == "datetime":
             dt_jst = gps_datetime_to_jst(row.gps_datetime)
-            label_value(ctx, x, y, w, h, "TIME (JST)", dt_jst.strftime("%Y-%m-%d %H:%M:%S"), value_size=h * 0.45)
+            label_value(ctx, x, y, w, h, "TIME (JST)", dt_jst.strftime(wdg.get("format", "%Y-%m-%d %H:%M:%S")), value_size=h * 0.45)
         elif t == "position":
             panel(ctx, x, y, w, h)
             ctx.select_font_face("Helvetica", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)

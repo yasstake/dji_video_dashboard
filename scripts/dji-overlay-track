@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""DJI Studioの主映像からテレメトリを描画し、新しいプロジェクトの上段に挿入。"""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from dji_project_overlay import active_generation, build, load_signed
+from register_dji_copy import register
+
+HERE = Path(__file__).resolve().parent
+SUPPORT = Path.home() / 'Library/Application Support/DJI Studio'
+
+
+def project_root(value):
+    path = value.expanduser().resolve(strict=True)
+    for root in (path, *path.parents):
+        if not (root / 'proj.db').is_file():
+            continue
+        draft = root / 'nova/draft.proj'
+        if not (draft / 'project.meta').is_file():
+            continue
+        if (draft / 'manifest.json').is_file():
+            raise ValueError('この旧形式のプロジェクトは、DJI Studioで開いて現行形式で保存してから指定してください。')
+        generation = active_generation(root)
+        if path not in (root, root/'proj.db', draft, draft/'project.meta', generation,
+                        generation/'draft.json', generation/'manifest.json'):
+            raise ValueError('現行のdraft.json、proj.db、またはプロジェクトフォルダを指定してください。')
+        load_signed(generation/'draft.json')
+        return root
+    raise ValueError('DJI Studioのプロジェクトフォルダ一式が見つかりません。')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('project', type=Path, help='プロジェクトフォルダ、proj.db、または現行のdraft.json')
+    parser.add_argument('--gpx', type=Path, help='航海ログ。省略時は動画のGPSを使用')
+    parser.add_argument('--config', type=Path, default=HERE.parent/'overlay_config.yaml', help='計器のYAML')
+    parser.add_argument('--out', type=Path, help='新しい保存先。既定はカレントディレクトリ内')
+    parser.add_argument('--python', type=Path, default=Path(sys.executable), help='描画環境のPython')
+    parser.add_argument('--register', action='store_true', help='完了後、終了中のDJI Studioに登録')
+    parser.add_argument('--name', help='DJI Studioに表示するプロジェクト名')
+    args = parser.parse_args()
+    src = project_root(args.project)
+    dest = (args.out or Path(f'DJI-{src.name}-telemetry')).expanduser().resolve()
+    if dest == src or src in dest.parents:
+        parser.error('出力先は元プロジェクトの外を指定してください')
+    args.config = args.config.expanduser().resolve(strict=True)
+    if args.gpx:
+        args.gpx = args.gpx.expanduser().resolve(strict=True)
+    args.python = args.python.expanduser().absolute()  # Preserve venv symlink.
+    args.renderer = HERE/'render_overlay.py'
+    for tool in ('ffmpeg','ffprobe','exiftool','swift'):
+        if not shutil.which(tool):
+            parser.error(f'コマンドが見つかりません: {tool}')
+    if not args.python.is_file():
+        parser.error('描画環境のPythonを --python で指定してください')
+    if args.register:
+        status = subprocess.run(['pgrep','-x','DJIStudio'],capture_output=True)
+        if status.returncode != 1 or status.stderr:
+            parser.error('DJI Studioを終了してMacのターミナルから実行してください')
+    dest.mkdir(parents=True, exist_ok=False)
+    args.media_dir = dest/'media'
+    try:
+        args.media_dir.mkdir()
+        with tempfile.TemporaryDirectory(dir=dest) as stage:
+            project = Path(stage)/'project'
+            shutil.copytree(src,project)
+            build(project,args)
+            project.rename(dest/'project')
+    except BaseException:
+        shutil.rmtree(dest)
+        raise
+    print('作成完了:', dest/'project', flush=True)
+    if args.register:
+        register(SUPPORT,dest/'project',args.name or dest.name)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError) as e:
+        sys.exit(str(e))
