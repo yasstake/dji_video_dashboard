@@ -31,6 +31,7 @@ pip install -r requirements.txt
 | `scripts/render_overlay.py` | 速度/進行方向/位置/時刻を表示する、背景透明のダッシュボードオーバレイ動画 | Action / Osmo 360 共通 |
 | `scripts/generate_start_map.py` | 動画開始地点をOpenSeaMap上にマーカー表示したHD静止画 | Action / Osmo 360 共通 |
 | `scripts/generate_landmark_panorama.py` | 開始地点から見える山・観光地にラベルを付けた360度パノラマ静止画 | **Osmo 360のみ** |
+| `scripts/earth2geotiff.py` | 北向きのEarth Studio Exportから先頭画像を一括変換 | 共通 |
 | `scripts/earth_studio_to_geotiff.py` | Google Earth Studioの静止画をWGS 84 GeoTIFFへ変換 | 共通 |
 | `scripts/render_geotiff_track.py` | GeoTIFF(地図/空撮画像)上に現在位置・進行方向を赤い矢印でマークした動画を生成 | Action / Osmo 360 共通 |
 
@@ -121,6 +122,25 @@ cp config.example.yaml my_config.yaml
 * 中身の詳しい意味はファイル内のコメントを参照
 
 ## 7. Google Earth Studio画像をGeoTIFFへ変換
+
+### 北向きのExportを一括変換
+
+依存パッケージを入れた `venv` または `.venv` を用意し、`make install` で
+`~/bin` にコマンドを設置します。次の例では `~/bin` を PATH に追加済みとします。
+
+```bash
+earth2geotiff --check /Volumes/Video/Youtube/DAY17/Basemap
+earth2geotiff /Volumes/Video/Youtube/DAY17/Basemap
+```
+
+Export単体または複数のExportを直下に置いたフォルダを指定します。
+各Exportには3D Tracking Dataの `名前.json` と `footage/名前_0.jpeg` が必要です。
+方位または傾斜が0°から外れると警告して全件停止します（計算誤差の許容幅は1e-10度）。
+`--check` は入力検査のみです。出力は入力先の `GeoTIFF/名前_0.tif`（EPSG:4326）で、
+`-o 出力フォルダ` で変更できます。既存ファイルは上書きしません。
+球面上の海抜0mを仮定するため、標高の高い場所では位置ずれが生じます。
+
+### 画像を個別に変換
 
 Earth Studioで真俯瞰画像（Camera Tilt=0）を書き出します。北向きでなくても、
 画像上方向の方位を指定すれば回転を保持したGeoTIFFを生成できます。

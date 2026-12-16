@@ -11,6 +11,7 @@ set -e
 REPO_DIR="__REPO_DIR__"
 SCRIPT="__SCRIPT__"
 PYTHON="$REPO_DIR/venv/bin/python3"
+[[ -x "$PYTHON" ]] || PYTHON="$REPO_DIR/.venv/bin/python3"
 
 orig_dir="$(pwd)"
 args=()

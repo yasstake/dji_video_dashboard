@@ -2,7 +2,7 @@ BIN_DIR := $(HOME)/bin
 REPO_DIR := $(CURDIR)
 
 # command name -> scripts/*.py
-BIN_SCRIPTS := render_overlay generate_start_map generate_landmark_panorama earth_studio_to_geotiff render_geotiff_track
+BIN_SCRIPTS := render_overlay generate_start_map generate_landmark_panorama earth_studio_to_geotiff render_geotiff_track earth2geotiff
 
 install:
 	mkdir -p $(BIN_DIR)
